@@ -23,7 +23,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     // Human-synced copy of package.json#version: client bundles cannot read
     // package.json at runtime. Bump together with `npm version`.
-    const VERSION = '1.7.1'
+    const VERSION = '1.7.2'
 
     const React = require('react')
     const h = React.createElement
@@ -267,6 +267,33 @@ window.__ModuleLoader__.load({
 
     /** "Clean and remove group" may only unregister a group that is really empty now. */
     const shouldRemoveGroup = (result) => result !== null && Array.isArray(result.failed) && result.failed.length === 0
+
+    /**
+     * Split the session list into the two buckets the cleanup panel needs.
+     *
+     * The list snapshot is a map keyed by session id and its rows carry `id`
+     * (plus `origin`), NOT `sessionId` — reading `row.sessionId` yields
+     * undefined, which silently empties the "Ungrouped" bucket and the
+     * subagent-children list. The map key is the reliable id source; the
+     * row's own `id` is the fallback.
+     * @param {Record<string, object>|Map<string, object>|undefined} byId - session list rows by id.
+     * @param {Iterable<string>} owned - session ids a workspace accounts for.
+     * @returns {{ungrouped: string[], subagents: string[]}} sessions no group owns, and subagent children.
+     */
+    function bucketSessions(byId, owned) {
+      const ownedSet = new Set(owned ?? [])
+      const entries = byId instanceof Map ? [...byId.entries()] : Object.entries(byId ?? {})
+      const ungrouped = []
+      const subagents = []
+      for (const [key, row] of entries) {
+        if (row === null || typeof row !== 'object') continue
+        const sessionId = typeof row.id === 'string' && row.id !== '' ? row.id : key
+        if (typeof sessionId !== 'string' || sessionId === '') continue
+        if (row.origin === 'subagent') subagents.push(sessionId)
+        else if (ownedSet.has(sessionId) === false) ungrouped.push(sessionId)
+      }
+      return { ungrouped, subagents }
+    }
 
     /** Short human list of failed entries for the panel. */
     function describeFailures(failed, limit = 3) {
@@ -613,10 +640,7 @@ window.__ModuleLoader__.load({
       // "Ungrouped"; subagent children never belong in that bucket.
       const owned = new Set()
       for (const workspace of workspaces) for (const id of workspace?.sessionIds ?? []) owned.add(id)
-      const ungroupedSessionIds = Object.values(summaries ?? {})
-        .filter((summary) => summary !== null && typeof summary === 'object' &&
-          summary.origin !== 'subagent' && owned.has(summary.sessionId) === false)
-        .map((summary) => summary.sessionId)
+      const { ungrouped: ungroupedSessionIds, subagents: subagentSessionIds } = bucketSessions(summaries, owned)
       /** @param {string} sessionId - id to classify. @returns {boolean} hidden inside a workspace row. */
       const isArchived = (sessionId) => archivedSet.has(sessionId)
       /** @param {string} sessionId - id to classify. @returns {boolean} a subagent child, not a user row. */
@@ -635,10 +659,6 @@ window.__ModuleLoader__.load({
       const ungroupedSplit = splitCount(ungroupedSessionIds)
       const total = workspaces.reduce((count, workspace) => count + (workspace?.sessionIds?.length ?? 0), 0) +
         ungroupedSessionIds.length
-
-      const subagentSessionIds = Object.values(summaries ?? {})
-        .filter((summary) => summary !== null && typeof summary === 'object' && summary.origin === 'subagent')
-        .map((summary) => summary.sessionId)
 
       // Publish the live view for the overlay panel (it has no hooks).
       React.useEffect(() => {
@@ -1000,7 +1020,7 @@ window.__ModuleLoader__.load({
 
     return {
       // Pure helpers for tools/smoke-client.mjs; the plugin loader reads only inject/apply.
-      __internals: { precheckBatch, deleteSerially, shouldRemoveGroup, describeFailures, describeActivity, selectTopLevel },
+      __internals: { precheckBatch, deleteSerially, shouldRemoveGroup, describeFailures, describeActivity, selectTopLevel, bucketSessions },
       inject: ['slots', 'locale'],
       apply(ctx) {
         ensureStyles()

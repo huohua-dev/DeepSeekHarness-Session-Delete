@@ -14,7 +14,7 @@ const exportsOf = registration.factory((name) => {
   if (name === 'react') return { createElement: () => null, Fragment: 'fragment' }
   throw new Error(`unexpected require ${name}`)
 })
-const { precheckBatch, deleteSerially, shouldRemoveGroup, describeFailures, describeActivity, selectTopLevel } = exportsOf.__internals
+const { precheckBatch, deleteSerially, shouldRemoveGroup, describeFailures, describeActivity, selectTopLevel, bucketSessions } = exportsOf.__internals
 
 const checks = []
 const check = (label, ok, detail) => {
@@ -71,6 +71,23 @@ check('client exposes the helpers and keeps inject/apply', typeof exportsOf.appl
   check('subagent children ride with their root, whatever the id shape',
     sent.length === 2 && sent.includes('od-166881ad-7e33-40ff-a0ea-2e1bbeddc012') && !sent.includes(child), JSON.stringify(sent))
   check('child detection comes from the session list, not from the id prefix', selectTopLevel(['session-x'], []).length === 1)
+}
+{
+  // The session-list rows carry `id`, not `sessionId` — reading `row.sessionId`
+  // silently empties the "Ungrouped" bucket and the subagent list.
+  const rows = {
+    'session-a': { id: 'session-a', origin: undefined },
+    'session-b': { id: 'session-b', origin: undefined },
+    'session-child': { id: 'session-child', origin: 'subagent' },
+  }
+  const bucketed = bucketSessions(rows, ['session-b'])
+  check('the "Ungrouped" bucket lists sessions no group owns',
+    bucketed.ungrouped.length === 1 && bucketed.ungrouped[0] === 'session-a', JSON.stringify(bucketed))
+  check('subagent children are counted as children, never as ungrouped',
+    bucketed.subagents.length === 1 && bucketed.subagents[0] === 'session-child' && !bucketed.ungrouped.includes('session-child'))
+  check('a row without an id still resolves through the map key',
+    bucketSessions({ 'session-c': { origin: undefined } }, []).ungrouped[0] === 'session-c')
+  check('an empty list yields empty buckets', bucketSessions(undefined, []).ungrouped.length === 0)
 }
 
 const failed = checks.filter((ok) => !ok).length

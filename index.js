@@ -16,8 +16,10 @@
  * A deletion covers one top-level session AND its subagent subtree (every
  * descendant whose header says `origin: 'subagent'`, at any depth — a
  * `subagent_fork` child carries a full copy of its parent's history). A user
- * fork (`parentSession` without the subagent origin) is an independent
- * conversation and is never deleted; it is only counted.
+ * fork is an independent conversation and is never deleted; it is only
+ * counted. 0.2.1 recorded it as `parentSession` without the subagent origin,
+ * 0.2.2 dropped `parentSession` from ordinary forks — either way it sits
+ * outside the subtree, and the count only reflects the 0.2.1 shape.
  *
  * The delete path, in order:
  *
@@ -30,8 +32,9 @@
  *      session (archived sessions refuse `agent/pre-step`, so nothing can wake
  *      them mid-deletion). With `stopActivity` the plugin then waits for the
  *      activity report to drain;
- *   3. every reminder bound to a member (active AND inactive) is removed
- *      through the schedule service;
+ *   3. every reminder bound to a member (active AND the leftover ones —
+ *      0.2.1 `inactive`, 0.2.2 `paused` / `ended`) is removed through the
+ *      schedule service;
  *   4. resident members are flushed and then detached from the live store
  *      (leaf first) — the one step resting on internals, see
  *      {@link unloadLiveSession};
@@ -45,7 +48,9 @@
  *      gone ids); a member that is still resident stays archived as an honest
  *      "hidden until restart" fallback, and the response says `hidden: true`.
  *
- * Runtime contracts verified against app.asar 0.2.1-rc.3.
+ * Runtime contracts verified against app.asar 0.2.1-rc.3 and 0.2.2-rc.1
+ * (0.2.2 rewrote the schedule service: `delete` → `edit({action:'delete'})`
+ * and `sessionId` → `target.sessionId`; both shapes are handled).
  */
 
 import { homedir, tmpdir } from 'node:os'
@@ -662,13 +667,40 @@ async function detachFromWorkspaces(registry, members, errors) {
  * ------------------------------------------------------------------------ */
 
 /**
- * Remove every reminder (active and inactive) bound to a member. The archive
- * stop already deletes ACTIVE rows; ended rows stay in the catalog with their
- * delivery history until deleted explicitly.
+ * The session a reminder delivers to.
+ *
+ * 0.2.1 kept it as a top-level `sessionId`; 0.2.2 rewrote the catalog entry
+ * and moved it into `target` (`{kind: 'session' | 'new_once' | 'new'}`). A
+ * `new` target has no session of its own and is never bound to a member.
+ * @param {object} task - one catalog entry.
+ * @returns {string|undefined} the target session id, if the entry names one.
+ */
+const reminderSessionId = (task) => {
+  const target = task?.target
+  if (target && typeof target === 'object' && typeof target.sessionId === 'string' && target.sessionId !== '') {
+    return target.sessionId
+  }
+  if (typeof task?.sessionId === 'string' && task.sessionId !== '') return task.sessionId
+  return undefined
+}
+
+/**
+ * Remove every reminder bound to a member. The archive stop already deletes
+ * ACTIVE rows; the remaining rows (0.2.1 `inactive`, 0.2.2 `paused` / `ended`)
+ * stay in the catalog with their delivery history until deleted explicitly.
+ *
+ * 0.2.2 replaced `delete({sessionId, id})` with `edit({id, action: 'delete'})`
+ * and dropped the top-level `sessionId`; both are handled here so one build
+ * keeps working across the two service contracts. The `edit` delete branch
+ * validates no target, so a reminder whose session is already gone is still
+ * removable.
+ * @returns {Promise<string[]>} the ids of the removed reminders.
  */
 async function eraseReminders(ctx, members, errors) {
   const schedule = serviceOf(ctx, 'schedule')
-  if (typeof schedule?.catalog !== 'function' || typeof schedule?.delete !== 'function') return []
+  const canDelete = typeof schedule?.delete === 'function'
+  const canEdit = typeof schedule?.edit === 'function'
+  if (typeof schedule?.catalog !== 'function' || (!canDelete && !canEdit)) return []
   const memberSet = new Set(members)
   let catalog
   try {
@@ -679,12 +711,17 @@ async function eraseReminders(ctx, members, errors) {
   }
   const removed = []
   for (const task of catalog ?? []) {
-    if (!memberSet.has(task?.sessionId)) continue
+    const sessionId = reminderSessionId(task)
+    if (sessionId === undefined || !memberSet.has(sessionId)) continue
     try {
-      const result = await schedule.delete({ sessionId: task.sessionId, id: task.id })
-      if (result?.deleted !== false) removed.push(task.id)
+      const result = canDelete
+        ? await schedule.delete({ sessionId, id: task.id })
+        : await schedule.edit({ id: task.id, action: 'delete' })
+      // Both contracts answer a completed removal with `deleted: true`; a
+      // missing task answers `deleted: false` (0.2.1) or a `code` (0.2.2).
+      if (result?.deleted === true) removed.push(task.id)
     } catch (error) {
-      errors.push({ sessionId: task.sessionId, step: 'schedule', message: messageOf(error) })
+      errors.push({ sessionId, step: 'schedule', message: messageOf(error) })
     }
   }
   return removed

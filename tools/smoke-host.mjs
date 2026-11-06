@@ -1,8 +1,17 @@
 // Smoke test for the host half: drive /status, /precheck and /delete through
 // the registered route against a FAKE Host — fake workspace registry, live
 // store, agents, persistence, schedule, jobs and storage domains that follow
-// the 0.2.1-rc.3 contracts. Every file lives under a throwaway temp dir; the
-// real DSH home is never read or written.
+// the 0.2.1-rc.3 and 0.2.2-rc.1 contracts. Every file lives under a throwaway
+// temp dir; the real DSH home is never read or written.
+//
+// The schedule contract is switchable because 0.2.2 rewrote it:
+//   0.2.1 — `delete({sessionId, id})`; catalog entries carry a top-level
+//           `sessionId` and `status: 'active' | 'inactive'`;
+//   0.2.2 — no `delete` at all, only `edit({id, action: 'delete'})`; catalog
+//           entries carry `target: {kind: 'session', sessionId}` and
+//           `status: 'active' | 'paused' | 'ended'`.
+// The default is the current upstream (0.2.2); run with
+// `DSH_SMOKE_SCHEDULE=0.2.1 node tools/smoke-host.mjs` for the older one.
 //
 // Pinned behaviours (numbers follow the 1.7.0 audit list):
 //   1  busy gate = `workspace/session-activity` waterfall + agent.status
@@ -41,6 +50,16 @@ const top = () => `session-${randomUUID()}`
 const bare = () => randomUUID()
 const spillDirName = (id) => `session-${createHash('sha256').update(id).digest('hex').slice(0, 12)}`
 const projectKey = (cwd) => `--${cwd.replace(/[\\/]+/g, '-').replace(/^-+/, '')}--`
+
+/* The upstream schedule contract the fake host emulates (see the header).
+   `node tools/smoke-host.mjs 0.2.1` or DSH_SMOKE_SCHEDULE=0.2.1 selects the
+   older contract; anything else means the current upstream (0.2.2). */
+const SCHEDULE_CONTRACT = (process.argv[2] ?? process.env.DSH_SMOKE_SCHEDULE) === '0.2.1' ? '0.2.1' : '0.2.2'
+/** Status of a reminder that the archive stop leaves behind. */
+const LEFTOVER_STATUS = SCHEDULE_CONTRACT === '0.2.2' ? 'ended' : 'inactive'
+/** The session a stored reminder delivers to, per contract. */
+const taskSessionId = (task) =>
+  SCHEDULE_CONTRACT === '0.2.2' ? task?.target?.sessionId : task?.sessionId
 
 /* ------------------------------------------------------------------------ *
  * The fake world
@@ -173,12 +192,12 @@ on('workspace/session-stop', ({ sessionId }) => {
 })
 // schedule family: active rows; stop DELETES active rows only
 on('workspace/session-activity', async ({ sessionId }, next) => {
-  const active = [...tasks.values()].filter((task) => task.sessionId === sessionId && task.status === 'active')
+  const active = [...tasks.values()].filter((task) => taskSessionId(task) === sessionId && task.status === 'active')
   const rest = await next()
   return active.length ? [{ kind: 'schedule', items: active.map((task) => ({ id: task.id, label: task.title })) }, ...rest] : rest
 })
 on('workspace/session-stop', async ({ sessionId }) => {
-  for (const task of [...tasks.values()]) if (task.sessionId === sessionId && task.status === 'active') tasks.delete(task.id)
+  for (const task of [...tasks.values()]) if (taskSessionId(task) === sessionId && task.status === 'active') tasks.delete(task.id)
 })
 
 const runningAgent = (id, { stoppable = true } = {}) => {
@@ -198,21 +217,38 @@ const runningJob = (sessionId, { stoppable = true } = {}) => {
 }
 const addTask = (sessionId, status, title = 'SECRET-REMINDER-TITLE') => {
   const id = `task-${randomUUID().slice(0, 8)}`
-  tasks.set(id, { id, sessionId, status, title, scheduledAt: new Date().toISOString() })
+  const base = { id, status, title, scheduledAt: new Date().toISOString() }
+  // 0.2.2 moved the destination into `target`; 0.2.1 kept it top-level.
+  tasks.set(id, SCHEDULE_CONTRACT === '0.2.2'
+    ? { ...base, target: { kind: 'session', sessionId } }
+    : { ...base, sessionId })
   return id
 }
 
 // ---- schedule service -------------------------------------------------------
-const schedule = {
-  async catalog() { return [...tasks.values()].map((task) => ({ ...task })) },
-  async delete({ sessionId, id }) {
-    const task = tasks.get(id)
-    if (!task || task.sessionId !== sessionId) return { id, deleted: false, code: 'schedule_not_found' }
-    tasks.delete(id)
-    calls.push(`schedule.delete:${id}`)
-    return { id, deleted: true }
-  },
-}
+const schedule = SCHEDULE_CONTRACT === '0.2.2'
+  ? {
+      // 0.2.2: no `delete` at all — the only removal path is `edit`.
+      async catalog() { return [...tasks.values()].map((task) => ({ ...task })) },
+      async edit({ id, action }) {
+        const task = tasks.get(id)
+        if (!task) return { id, code: 'schedule_not_found' }
+        if (action !== 'delete') return { id, code: 'schedule_not_found' }
+        tasks.delete(id)
+        calls.push(`schedule.edit:${id}`)
+        return { id, deleted: true }
+      },
+    }
+  : {
+      async catalog() { return [...tasks.values()].map((task) => ({ ...task })) },
+      async delete({ sessionId, id }) {
+        const task = tasks.get(id)
+        if (!task || task.sessionId !== sessionId) return { id, deleted: false, code: 'schedule_not_found' }
+        tasks.delete(id)
+        calls.push(`schedule.delete:${id}`)
+        return { id, deleted: true }
+      },
+    }
 
 // ---- live store -------------------------------------------------------------
 let unloadSupported = true
@@ -514,7 +550,7 @@ const UNRELATED = addSession(top())
   runningAgent(B_CHILD)
   const job = runningJob(B)
   const active = addTask(B, 'active')
-  const ended = addTask(B, 'inactive')
+  const ended = addTask(B, LEFTOVER_STATUS)
   const foreign = addTask(UNRELATED, 'active')
   const refused = await del(B)
   check('[6] an active reminder alone is activity: plain delete refused', refused.status === 409 && refused.body.active.some((entry) => entry.activity.some((a) => a.kind === 'schedule')))
@@ -523,7 +559,8 @@ const UNRELATED = addSession(top())
   check('[1] stopActivity=true stops and deletes', res.status === 200 && res.body.ok === true, JSON.stringify(res.body))
   check('[1] turn, subagent and job were stopped first', agents.get(B).status === 'idle' && agents.get(B_CHILD).status === 'idle' && job.status === 'killed')
   check('[6] the active reminder is gone (archive stop)', !tasks.has(active))
-  check('[6] the inactive reminder is gone (schedule.delete)', !tasks.has(ended) && calls.includes(`schedule.delete:${ended}`))
+  const removalCall = SCHEDULE_CONTRACT === '0.2.2' ? `schedule.edit:${ended}` : `schedule.delete:${ended}`
+  check(`[6] the leftover reminder is gone (${removalCall})`, !tasks.has(ended) && calls.includes(removalCall))
   check('[6] another session’s reminder survives', tasks.has(foreign))
   check('[6] subtree data gone, pin gone, not archived', goneOnDisk(B) && goneOnDisk(B_CHILD) && !registry.pinnedSessionIds.includes(B) && !registry.archivedSessionIds.includes(B))
   tasks.delete(foreign)

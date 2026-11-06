@@ -117,7 +117,7 @@ dsh plugin --profile desktop remove dsh-session-clean
 
 | | |
 |---|---|
-| DeepSeek Harness | 桌面版 `0.2.1-rc.3` —— 1.7.x 已实测（隔离 DSH home 端到端）。1.6.x 及更早按 `0.2.0-rc.2` 写成，在 0.2.1 上忙碌检查失效、子代理会话不删，请升级 |
+| DeepSeek Harness | 桌面版 `0.2.2-rc.1` —— 1.7.2 已适配并实测；`0.2.1-rc.3` —— 1.7.x 已实测（隔离 DSH home 端到端）。1.6.x 及更早按 `0.2.0-rc.2` 写成，在 0.2.1 上忙碌检查失效、子代理会话不删，请升级 |
 | Profile | **desktop：已实测、正式支持。** Web 形态 profile（`dsh web` 浏览器形态）：按设计可用（只用到 Web 面 API，无桌面端专属调用），但**未单独实测——请自行尝试并反馈遇到的问题** |
 | Node | ≥ 18（DSH 运行时自带） |
 | 能力分类 | 界面与体验 |
@@ -125,7 +125,7 @@ dsh plugin --profile desktop remove dsh-session-clean
 ## 技术说明（普通用户可跳过）
 
 - **客户端半** `client.js`：向官方 slot 列表 `sidebar.workspaces.session.menu.item` 注册 `order: 500` 的菜单行（与内置 pin=100 / rename=200 / fork=300 / archive=400 同一列表，官方支持的扩展点）；忙碌状态来自宿主注入的 `useSessionStatus` 快照；确认弹窗挂在框架级 `shell.overlay` 槽位，菜单关闭不会连带销毁。
-- **宿主半** `index.js`：注册私有路由 `/_dsh-session-clean`（disposer 由 `ctx.effect` 持有，可停用 / 重载），按固定顺序删除——① 用 `sessionPersistence.list()` 的会话头收集子代理子树（`origin: 'subagent'` 沿 `parentSession` 递归），分叉只计数 → ② 对子树每个会话跑官方 `workspace/session-activity`（turn / subagent / job / schedule）并看 `agent.status`，有活动就 409 → ③ `workspaceRegistry.archiveSession(id, { stopActivity })` 停活动、清置顶、冻结会话，带停止时轮询直到活动清空 → ④ 经 schedule 服务删提醒 → ⑤ 仍驻留的会话先 flush 再卸载，从叶到根 → ⑥ `WorkspaceEntity.detachSession` 移出工作区 → ⑦ 删会话目录（取自持久化后端的 `locate` / `root`）、`session_projcache` 记录、spill 目录，均有界重试 → ⑧ 删干净的会话 `unarchiveSession` 清掉归档标记。注册表**只走公开方法**：直接写存储域会被注册表的内存缓存在下一次官方写入时整体覆盖回去。
+- **宿主半** `index.js`：注册私有路由 `/_dsh-session-clean`（disposer 由 `ctx.effect` 持有，可停用 / 重载），按固定顺序删除——① 用 `sessionPersistence.list()` 的会话头收集子代理子树（`origin: 'subagent'` 沿 `parentSession` 递归），分叉只计数（0.2.2 起普通分叉不再带 `parentSession`，该计数只对 0.2.1 成立；两种情况下分叉都不会被删） → ② 对子树每个会话跑官方 `workspace/session-activity`（turn / subagent / job / schedule）并看 `agent.status`，有活动就 409 → ③ `workspaceRegistry.archiveSession(id, { stopActivity })` 停活动、清置顶、冻结会话，带停止时轮询直到活动清空 → ④ 经 schedule 服务删提醒（0.2.1 的 `delete({sessionId, id})` 与 0.2.2 的 `edit({id, action:'delete'})` 两套契约都兼容；0.2.2 的目录项把 `sessionId` 挪进了 `target`） → ⑤ 仍驻留的会话先 flush 再卸载，从叶到根 → ⑥ `WorkspaceEntity.detachSession` 移出工作区 → ⑦ 删会话目录（取自持久化后端的 `locate` / `root`）、`session_projcache` 记录、spill 目录，均有界重试 → ⑧ 删干净的会话 `unarchiveSession` 清掉归档标记。注册表**只走公开方法**：直接写存储域会被注册表的内存缓存在下一次官方写入时整体覆盖回去。
 - **卸载活会话**用的是框架自己的拆除原语 `SessionStore.liveEntryFor(session).detach()`（即属主卸载时执行的同一段 `store.delete` + `session/disposed`）。该事件被会话控制器转成 `api-session/removed`，客户端据此**真的把那一行删掉**，同时关闭该会话的日志写入器，因此对话记录不会被重新落盘。`liveEntryFor` / `detachEntered` 属于内部成员（不在生成的 API catalog 里），所以每一步都先做能力探测，失败就保持官方归档状态作为「如实汇报的隐藏」（响应 `hidden: true`），不做无声的假删除，重启后由启动清理经 `unarchiveSession` 收尾。
 - **投影缓存为什么必须单独处理**：它是「写回型自愈缓存」，且该域真正的表名是 `sessions`、键是完整会话 id。必须通过活动域删键（而不是只删文件），否则域内存里的那行还在，下一次检查点就会把文件重新写出来。
 - 不修改 `app.asar`，不 patch 任何官方装载行，升级 DSH 不受影响。
