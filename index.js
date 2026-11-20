@@ -1110,10 +1110,14 @@ export function apply(ctx, config = {}) {
 
   // The registration returns a disposer; owning it through ctx.effect lets
   // the plugin be disabled, reloaded and re-enabled without a duplicate-path
-  // throw.
+  // throw. A host without ctx.effect gets the disposer back from apply()
+  // instead (the cordis convention): a bare registration would squat on the
+  // webserver prefix table for the life of the process and make every later
+  // update or reinstall fail with "duplicate prefix route".
   const route = { kind: 'prefix', path: ROUTE_PREFIX, handler }
+  let routeDisposer
   if (typeof ctx.effect === 'function') ctx.effect(() => server.register(route), `session-delete: ${ROUTE_PREFIX}`)
-  else server.register(route)
+  else routeDisposer = server.register(route)
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
       for (const timer of timers) clearTimeout(timer)
@@ -1133,4 +1137,5 @@ export function apply(ctx, config = {}) {
   log(`删除接口就绪：${ROUTE_PREFIX}/{status,precheck,delete}`)
   void opLog(`plugin activated, routes on ${ROUTE_PREFIX}`)
   void pruneDanglingIds(ctx, state).catch((error) => opLog(`startup prune failed: ${messageOf(error)}`))
+  return routeDisposer
 }
