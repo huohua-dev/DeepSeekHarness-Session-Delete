@@ -18,7 +18,8 @@
 //   2  subagent subtree (nested, seeded) deleted; user forks kept + counted
 //   3  registry touched only through archive/unarchive/pin/unpin/detachSession
 //   4  POST precheck, no 200 cap, 5000 hard limit, malformed/empty rejected
-//   5  route disposer owned by ctx.effect → re-apply after dispose works
+//   5  route disposer owned by ctx.effect → re-apply after dispose works;
+//      a host without ctx.effect gets the disposer back from apply()
 //   6  reminders (active via stop, inactive via delete) removed, others kept
 //   7  flush before detach, leaf first; bounded removal retry
 //   8  (client — see smoke-client.mjs)
@@ -445,6 +446,25 @@ const check = (label, ok, detail) => {
   await sleep(50) // startup prune of the empty registry
 }
 
+/* A host without ctx.effect (upstream 1.6.4): the registration's disposer goes
+   back to the loader as apply()'s return value, so a bare register() can never
+   squat on the prefix table and fail the next update with "duplicate route". */
+{
+  routes.clear()
+  const legacy = makeCtx()
+  delete legacy.effect
+  const disposer = mod.apply(legacy, OPTIONS)
+  check('[5] without ctx.effect, apply() hands the route disposer back to the loader', typeof disposer === 'function' && routes.has('/_dsh-session-clean'))
+  if (typeof disposer === 'function') disposer()
+  check('[5] the loader calling it removes the route', !routes.has('/_dsh-session-clean'))
+  let reapplied = true
+  try { mod.apply(makeCtx(), OPTIONS) } catch { reapplied = false }
+  check('[5] re-applying after that does not hit "duplicate route"', reapplied && routes.has('/_dsh-session-clean'))
+  routes.clear()
+  check('[5] with ctx.effect the disposer stays with the context (apply returns nothing)', mod.apply(makeCtx(), OPTIONS) === undefined)
+  await sleep(50) // startup prune of the empty registry
+}
+
 /* ------------------------------------------------------------------------ *
  * 10. trust + wire hygiene
  * ------------------------------------------------------------------------ */
@@ -592,6 +612,20 @@ const UNRELATED = addSession(top())
   agents.get(R).status = 'idle'
 }
 
+/* The activity probe must not read a malformed result as idle. */
+{
+  const R = addSession(top())
+  const ctx = makeCtx()
+  ctx.waterfall = async () => null
+  routes.clear()
+  mod.apply(ctx, OPTIONS)
+  const res = await del(R)
+  check('[1] malformed activity report refuses deletion', res.status === 409 && res.body.active?.[0]?.activity?.[0]?.kind === 'unknown' && intactOnDisk(R))
+  ctx.dispose()
+  mod.apply(makeCtx(), OPTIONS)
+  await del(R)
+}
+
 /* ------------------------------------------------------------------------ *
  * 11. degraded unload: stays archived (hidden) through the registry
  * ------------------------------------------------------------------------ */
@@ -633,11 +667,12 @@ if (typeof process.getuid === 'function' && process.getuid() === 0) {
   const S1_CHILD = bare()
   // Both appear WITHOUT a session/created event and after the snapshot is warm:
   // the only way to see them is the freshness rule for an id the cache lacks.
+  const first = await call('GET', `/_dsh-session-clean/status?sessionId=${top()}`) // warms the cache with neither
   addSilentSession(S1)
   addSilentSession(S1_CHILD, { parentSession: S1, origin: 'subagent' })
-  const first = await call('GET', `/_dsh-session-clean/status?sessionId=${top()}`) // warms the cache with neither
+  const before = listCalls
   const st = await call('GET', `/_dsh-session-clean/status?sessionId=${S1}`)
-  check('freshness: an unknown id re-lists, so its whole subtree is seen', first.status === 200 && st.body.subagents === 1, `subagents=${st.body.subagents}`)
+  check('freshness: an unknown id re-lists, so its whole subtree is seen', first.status === 200 && listCalls === before + 1 && st.body.subagents === 1, `subagents=${st.body.subagents}`)
   const res = await del(S1)
   check('freshness: and it is deleted with its parent', res.body.deleted.length === 2 && goneOnDisk(S1_CHILD), JSON.stringify(res.body.deleted))
 }
@@ -680,16 +715,44 @@ if (typeof process.getuid === 'function' && process.getuid() === 0) {
   const res = await del(P)
   check('degraded index: delete still works through the scan fallback', res.status === 200 && res.body.ok === true && res.body.deleted.length === 2, JSON.stringify(res.body))
   check('degraded index: both session dirs removed', !existsSync(dirOf(P)) && !existsSync(dirOf(P_CHILD)))
-  // Second case: the registry does not know the session either (created after
-  // startup) while the listing is broken — deletion must still go through, and
-  // say the freeze step was skipped instead of pretending it happened.
+  // A readable cold log not known to the registry can still be removed.
   const Q = `od-${bare()}`
   write(Q, { id: Q, cwd: WORK, createdAt: Date.now(), isSeeded: false })
-  persistence.failure = 'corrupt session log "/x/y/session.v4.jsonl.zstd"'
   const res2 = await del(Q)
   check('degraded index: unknown-to-registry session still deletes and reports archiveSkipped',
-    res2.status === 200 && res2.body.deleted.includes(Q) && Array.isArray(res2.body.archiveSkipped) && res2.body.archiveSkipped.length === 1,
+    res2.status === 200 && res2.body.deleted.includes(Q) && res2.body.archiveSkipped?.length === 1,
     JSON.stringify(res2.body))
+
+  const C = top()
+  const C_CHILD = bare()
+  write(C, { id: C, cwd: WORK, createdAt: Date.now(), isSeeded: false })
+  write(C_CHILD, { id: C_CHILD, cwd: WORK, createdAt: Date.now(), isSeeded: false, origin: 'subagent', parentSession: C })
+  registry.knownIds.add(C); registry.knownIds.add(C_CHILD)
+  registry.state.pinnedSessionIds = [C, ...registry.state.pinnedSessionIds]
+  const originalArchive = registry.archiveSession
+  try {
+    // Start work after the plugin's own check but before the registry checks the child.
+    registry.archiveSession = function (id, options) {
+      if (id === C_CHILD) throw new ActiveError(id, [{ kind: 'job' }])
+      return originalArchive.call(this, id, options)
+    }
+    const late = await del(C)
+    check('degraded index: archive-time activity is refused and rolls back already-archived members',
+      late.status === 409 && late.body.active?.[0]?.sessionId === C_CHILD && existsSync(dirOf(C)) && existsSync(dirOf(C_CHILD)) && !registry.archivedSessionIds.includes(C) && registry.pinnedSessionIds.includes(C), JSON.stringify(late.body))
+    registry.archiveSession = function (id, options) {
+      if (id === C_CHILD) throw new Error('registry write failed')
+      return originalArchive.call(this, id, options)
+    }
+    const writeFailure = await del(C)
+    check('degraded index: a failed registry write is not treated like a lookup miss',
+      writeFailure.status === 500 && existsSync(dirOf(C)) && existsSync(dirOf(C_CHILD)) && !registry.archivedSessionIds.includes(C), JSON.stringify(writeFailure.body))
+    registry.archiveSession = function (id) { throw new Error(persistence.failure) }
+    const lookupFailure = await del(C)
+    check('degraded index: the same listing failure in the registry can still be recovered for cold logs',
+      lookupFailure.status === 200 && lookupFailure.body.archiveSkipped?.length === 2 && !existsSync(dirOf(C_CHILD)), JSON.stringify(lookupFailure.body))
+  } finally {
+    registry.archiveSession = originalArchive
+  }
   persistence.failure = null
   const ok = await call('GET', `/_dsh-session-clean/status?sessionId=${top()}`)
   check('degraded index: recovers once the backend listing works again', ok.status === 200)

@@ -7,29 +7,26 @@
 
 DSH 有归档、重命名、分叉，却**没有删除会话**。这个插件在侧栏每个会话的 `⋯` 菜单里补上一项红色「删除会话」，点之前先弹确认框。删就是真删：不会给你留个"看起来删了、过两天又冒出来"的尾巴。
 
-![会话菜单中的「删除会话」](https://raw.githubusercontent.com/Ansellwan/DeepSeekHarness-Session-Delete/main/docs/demo.png) ![删除确认框](https://raw.githubusercontent.com/Ansellwan/DeepSeekHarness-Session-Delete/main/docs/demo-confirm.png) ![会话有进行中的工作：确认框里可以先停止再删除](https://raw.githubusercontent.com/Ansellwan/DeepSeekHarness-Session-Delete/main/docs/demo-busy.png)
+![会话菜单中的「删除会话」](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo.png) ![删除确认框](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-confirm.png) ![会话有进行中的工作：确认框里可以先停止再删除](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-busy.png)
 
 ## 安装
 
 **主测试目标是 DeepSeek Harness 桌面版。** 浏览器形态的 web profile（`dsh web`）按设计应当可用——插件只用到 Web 面 API，没有任何桌面端专属调用——但**未单独实测**；Web 端用户请自行尝试，欢迎反馈结果。
 
+npm 徽章指的是上游发布包。要使用本文档描述的 fork 改动，请从此 fork 的 GitHub 仓库安装：
+
 ```bash
-# 从 npm 安装（推荐）—— 桌面版，已实测的主目标
-dsh plugin --profile desktop add dsh-session-clean
+# 桌面版
+dsh plugin --profile desktop add github:huohua-dev/DeepSeekHarness-Session-Delete
 
-# 浏览器形态 profile（dsh web）—— 按设计可用，但未单独实测
-dsh plugin --profile web     add dsh-session-clean
-
-# 从 GitHub 安装（桌面版）
-dsh plugin --profile desktop add github:Ansellwan/DeepSeekHarness-Session-Delete
+# 浏览器形态 profile（未单独实测）
+dsh plugin --profile web add github:huohua-dev/DeepSeekHarness-Session-Delete
 ```
 
-安装后**重启 DSH**（软件形态没有热刷新；`dsh web` 服务重启进程即可）。
-
-**升级**（add 不会自动升版，须显式版本号）：
+替换插件包后重启 DSH，以加载新代码。要固定或升级到 fork 的指定版本，替换下方的 `<标签或提交>`：
 
 ```bash
-dsh plugin --profile desktop add dsh-session-clean@<新版本号>
+dsh plugin --profile desktop add 'github:huohua-dev/DeepSeekHarness-Session-Delete#<标签或提交>'
 ```
 
 **卸载**：
@@ -50,17 +47,17 @@ dsh plugin --profile desktop remove dsh-session-clean
 
 点侧栏底部的「清理分组」，选一个分组，点「清空」，整组会话一次性删掉。列表里还有一行「未分组」，装的是不属于任何分组的会话。
 
-![清理分组面板：选一个分组，点清空](https://raw.githubusercontent.com/Ansellwan/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup.png)
+![清理分组面板：选一个分组，点清空](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup.png)
 
-- 组里有会话正在跑（回复中、等你确认、子代理 / 后台任务 / 提醒），整批先不删，并说明在忙什么；确认框的按钮会变成「停止并删除」，再点一次就停掉它们再删（未触发的提醒不会「自己结束」，靠这一步清掉）；预检请求本身失败会单独提示，不会误报成「正在运行」
+- 忙碌的分组仍可打开确认框。首次预检发现活动时不删除，改为说明在忙什么；点击「停止并删除」会重新预检。如有新增忙碌会话，需再次确认。预检本身失败会单独提示。
 - 分组再大也能清（实测 230+ 个会话的分组），不再有 200 个的上限；子代理会话跟着各自的主会话一起删
 - 已归档的会话也会一起删；行上写明「共 N 个会话 · M 个不在列表」，看到多少就删多少
-- 分组本身留着，只是变成空分组。想连分组一起删，用确认框里的「清空并移除分组」；只要有一个会话没删成功，分组就**不会**被移除，并列出失败的会话
-- 清理时会显示进度，结束告诉你删了几个；如果正在看的会话被删了，会自动切到同分组的新会话
+- 「清空并移除分组」只在本次确认的会话都已彻底删除、且最新分组快照没有其他成员时注销分组。失败和仅隐藏的会话会分别提示，分组保留。
+- 清理时会显示进度，结束告诉你删了几个；如果正在看的会话被彻底删除且分组仍在，插件会尝试打开同分组的新会话。
 
-![清空确认框](https://raw.githubusercontent.com/Ansellwan/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup-confirm.png) ![清理完成](https://raw.githubusercontent.com/Ansellwan/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup-done.png)
+![清空确认框](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup-confirm.png) ![清理完成](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup-done.png)
 
-![部分失败时保留分组并列出失败条目](https://raw.githubusercontent.com/Ansellwan/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup-partial.png)
+![部分失败时保留分组并列出失败条目](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup-partial.png)
 
 ### 两条“删分组”的路，故意分开
 
@@ -101,7 +98,7 @@ dsh plugin --profile desktop remove dsh-session-clean
 - **删了还能恢复吗？** 不能。没有回收站，也没有撤销。
 - **正在回复的会话能删吗？** 默认不能，会被拦下并列出在忙什么。确认框里可以选「停止并删除」：插件走 DSH 官方归档流程先停掉回合、子代理、后台任务和提醒，等它们真正停下再删；停不下来（超时）就什么都不删，并恢复原来的置顶 / 归档状态。
 - **提示"先藏起来"是什么意思？** 说明当前 DSH 版本不支持彻底移除，插件只能先把它隐藏，并如实告诉你；这一行会在**重启 DSH 后彻底消失**。插件宁可说清楚，也不会假装删成功。
-- **删的时候正在看这个会话怎么办？** 能删，但删完窗口会空着，点开别的会话即可。
+- **删的时候正在看这个会话怎么办？** 确认删掉当前会话后，插件会尝试打开同分组的新会话，不打断你已经切换过去的其他会话。原分组已移除时，由 DSH 决定落在哪个视图。
 - **会误删别的会话吗？** 不会。只动这个会话和它的子代理会话自己的文件；分叉会话和附件都不碰。
 - **id 不是 `session-…` 的会话能删吗？** 1.7.1 起可以。DSH 对会话 id 没有形状要求（连接器建的会话就叫 `od-<uuid>`），插件现在只校验「能不能安全当一层路径」，不再要求是 UUID；1.7.0 会误报「非法的 sessionId」。
 - **删完要不要重启才生效？** 不用。
@@ -117,9 +114,9 @@ dsh plugin --profile desktop remove dsh-session-clean
 
 | | |
 |---|---|
-| DeepSeek Harness | 桌面版 `0.2.2-rc.1` —— 1.7.2 已适配并实测；`0.2.1-rc.3` —— 1.7.x 已实测（隔离 DSH home 端到端）。1.6.x 及更早按 `0.2.0-rc.2` 写成，在 0.2.1 上忙碌检查失效、子代理会话不删，请升级 |
+| DeepSeek Harness | `0.2.2-rc.5` 已核对主要 API，并使用桌面版自带 Node 跑过冒烟测试，未重跑浏览器端到端；桌面版 `0.2.2-rc.1` —— 1.7.2 已适配并实测；`0.2.1-rc.3` —— 1.7.x 已实测（隔离 DSH home 端到端）。1.6.x 及更早按 `0.2.0-rc.2` 写成，在 0.2.1 上忙碌检查失效、子代理会话不删，请升级 |
 | Profile | **desktop：已实测、正式支持。** Web 形态 profile（`dsh web` 浏览器形态）：按设计可用（只用到 Web 面 API，无桌面端专属调用），但**未单独实测——请自行尝试并反馈遇到的问题** |
-| Node | ≥ 18（DSH 运行时自带） |
+| Node | 使用 DSH 自带的 Node；独立运行测试请用支持 Zstandard 的 Node 24（`0.2.2-rc.5` CLI 要求 ≥ 24.9.0） |
 | 能力分类 | 界面与体验 |
 
 ## 技术说明（普通用户可跳过）

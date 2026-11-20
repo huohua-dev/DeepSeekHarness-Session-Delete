@@ -268,15 +268,12 @@ async function unloadLiveSession(ctx, sessionId) {
 function createHeaderIndex(ctx, cacheMs) {
   let cached
   return {
-    /** True when the last load had to guess because the backend listing failed. */
-    degraded: false,
-    /** @returns {Promise<Map<string, object>>} id → header. */
+    /** @returns {Promise<{headers: Map<string, object>, fallback?: {stored: Map<string, object>, message: string}}>} one header snapshot and its provenance. */
     async load({ fresh = false } = {}) {
       const persistence = serviceOf(ctx, 'sessionPersistence')
       if (typeof persistence?.list !== 'function') throw httpError(503, '会话持久化服务不可用，无法确认要删除的范围')
       if (fresh || cached === undefined || Date.now() - cached.at > cacheMs) {
-        let stored
-        let degraded = false
+        let stored, fallback
         try {
           const snapshots = await persistence.list()
           stored = new Map()
@@ -285,18 +282,16 @@ function createHeaderIndex(ctx, cacheMs) {
             if (typeof header?.id === 'string') stored.set(header.id, header)
           }
         } catch (error) {
-          // ONE unreadable log makes the whole backend listing reject, which
-          // would take deletion down with it. Fall back to reading header
-          // frames straight from the persistence root so the user can still
-          // delete (the tree is rebuilt from the same fields the listing uses).
-          degraded = true
-          void opLog(`persistence listing failed, using header scan: ${messageOf(error)}`)
+          // A broken backend listing need not block deletion of readable logs.
+          const message = messageOf(error)
+          void opLog(`persistence listing failed, using header scan: ${message}`)
           stored = await scanStoredHeaders(sessionsRoot(ctx))
+          fallback = { stored, message }
         }
-        cached = { at: Date.now(), stored, degraded }
+        cached = { at: Date.now(), stored, fallback }
       }
-      this.degraded = cached.degraded === true
-      const headers = new Map(cached.stored)
+      const { stored, fallback } = cached
+      const headers = new Map(stored)
       const sessions = serviceOf(ctx, 'sessions')
       try {
         for (const session of sessions?.list?.() ?? []) {
@@ -306,7 +301,7 @@ function createHeaderIndex(ctx, cacheMs) {
       } catch {
         /* the live union is an addition, not a requirement */
       }
-      return headers
+      return { headers, fallback }
     },
     forget(ids) {
       if (cached === undefined) return
@@ -315,7 +310,6 @@ function createHeaderIndex(ctx, cacheMs) {
     /** Drop the snapshot so the next load re-lists (a session appeared or went away). */
     invalidate() {
       cached = undefined
-      this.degraded = false
     },
   }
 }
@@ -465,6 +459,7 @@ async function activityOf(ctx, sessionId) {
     try {
       const reported = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
       if (Array.isArray(reported)) entries.push(...reported.map(cleanActivity))
+      else entries.push({ kind: 'unknown', detail: 'invalid-activity-report' })
     } catch (error) {
       entries.push({ kind: 'unknown', detail: `activity-probe-failed: ${messageOf(error)}` })
     }
@@ -736,11 +731,10 @@ async function eraseReminders(ctx, members, errors) {
  * for the bulk path, but an id it does not know (a session created seconds ago,
  * a subagent that just spawned) buys exactly one fresh listing — a subtree is
  * only complete if the snapshot is.
- * @returns {Promise<Map<string, object>>} id → header.
  */
 async function loadHeadersFor(ctx, state, sessionId) {
-  const cachedHeaders = await state.headers.load()
-  if (cachedHeaders.has(sessionId) || isResident(ctx, sessionId)) return cachedHeaders
+  const snapshot = await state.headers.load()
+  if (snapshot.headers.has(sessionId) || isResident(ctx, sessionId)) return snapshot
   return await state.headers.load({ fresh: true })
 }
 
@@ -752,7 +746,7 @@ async function loadHeadersFor(ctx, state, sessionId) {
 async function deleteSession(ctx, state, rootId, stopActivity) {
   const { options } = state
   const registry = registryOf(ctx)
-  const headers = await loadHeadersFor(ctx, state, rootId)
+  const { headers, fallback } = await loadHeadersFor(ctx, state, rootId)
   const rootKnown = headers.has(rootId) || isResident(ctx, rootId)
   const { members, forks } = collectSubtree(headers, rootId)
   const known = members.filter((id) => headers.has(id) || isResident(ctx, id))
@@ -789,14 +783,14 @@ async function deleteSession(ctx, state, rootId, stopActivity) {
         await registry.archiveSession(id, { stopActivity })
         if (!preArchived.has(id)) archivedByUs.push(id)
       } catch (error) {
-        // The registry refuses ids it cannot confirm exist. When the session
-        // backend's listing is broken (the degraded header scan) that check can
-        // reject for a session that IS there — refuse everything and nobody can
-        // ever delete. Degrade instead of blocking: log it and report the
-        // member as un-frozen rather than pretending it was frozen.
-        if (!state.headers.degraded) throw error
-        archiveSkipped.push({ sessionId: id, message: messageOf(error) })
-        void opLog(`archive skipped (degraded listing) ${id}: ${messageOf(error)}`)
+        // A cold log verified by the fallback may be invisible to the registry.
+        // Only that lookup failure is recoverable, not an activity refusal or a
+        // failed registry write. Never proceed without archiving a live session.
+        const message = messageOf(error)
+        if (error?.name === 'WorkspaceActiveSessionError' || !fallback?.stored.has(id) || isResident(ctx, id) ||
+            (error?.name !== 'WorkspaceUnknownSessionError' && message !== fallback.message)) throw error
+        archiveSkipped.push({ sessionId: id, message })
+        void opLog(`archive skipped (degraded listing) ${id}: ${message}`)
       }
     }
   } catch (error) {
@@ -836,6 +830,19 @@ async function deleteSession(ctx, state, rootId, stopActivity) {
         body: { ok: false, code: 'stop-timeout', error: '已请求停止，但活动未在时限内结束，本次未删除', active: remaining },
       }
     }
+  } else {
+    // When a cold member could not be archived (or was already archived), the
+    // archive call provided no second admission check. Recheck before removal.
+    const unchecked = [...archiveSkipped.map(({ sessionId }) => sessionId), ...members.filter((id) => preArchived.has(id))]
+    const remaining = await subtreeActivity(ctx, new Set(unchecked))
+    if (remaining.length > 0) {
+      await rollback()
+      return { status: 409, body: { ok: false, code: 'active', error: '会话仍有进行中的工作，无法删除', active: remaining } }
+    }
+  }
+  if (archiveSkipped.some(({ sessionId }) => isResident(ctx, sessionId))) {
+    await rollback()
+    throw httpError(503, '会话已加载但未能归档，本次未删除')
   }
 
   // 3. Reminders bound to any member, ended ones included.
@@ -929,8 +936,8 @@ async function pruneDanglingIds(ctx, state) {
   if (archived.length === 0 && pinned.length === 0) return 0
   const root = sessionsRoot(ctx)
   if (!existsSync(root)) return 0
-  const headers = await state.headers.load({ fresh: true })
-  if (state.headers.degraded) {
+  const { headers, fallback } = await state.headers.load({ fresh: true })
+  if (fallback !== undefined) {
     void opLog('startup prune skipped: session listing is degraded')
     return 0
   }
@@ -1050,7 +1057,7 @@ export function apply(ctx, config = {}) {
       if (route === '/status') {
         if (req.method !== 'GET') throw httpError(405, '只支持 GET')
         const sessionId = requireSessionId(url.searchParams.get('sessionId') ?? '')
-        const headers = await loadHeadersFor(ctx, state, sessionId)
+        const { headers } = await loadHeadersFor(ctx, state, sessionId)
         const { members, forks } = collectSubtree(headers, sessionId)
         const active = await subtreeActivity(ctx, members)
         const rootActivity = active.find((entry) => entry.sessionId === sessionId)?.activity ?? []
@@ -1073,7 +1080,7 @@ export function apply(ctx, config = {}) {
         const ids = [...new Set(raw)]
         if (ids.length > PRECHECK_LIMIT) throw httpError(413, `一次最多预检 ${PRECHECK_LIMIT} 个会话`)
         for (const id of ids) requireSessionId(id)
-        const headers = await state.headers.load()
+        const { headers } = await state.headers.load()
         const sessions = []
         for (let start = 0; start < ids.length; start += PRECHECK_CHUNK) {
           for (const sessionId of ids.slice(start, start + PRECHECK_CHUNK)) {
