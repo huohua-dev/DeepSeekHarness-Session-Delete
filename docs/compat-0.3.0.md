@@ -84,3 +84,10 @@ DSH 桌面版从 0.2.x 升到 `0.3.0-rc.1` 后，对插件做了一次逐面审�
 - `session_auto_resume` 标记：需要一个被重启打断、等待决定的会话。
 - 若 profile 改用 `dsh-session-persistence-sqlite` 作权威会话存储（默认不是），插件只能删 JSONL 目录，
   SQLite 里的行不会删；`sessionPersistence.list()` 仍会列出它，删除会如实报告失败项而不是假装成功。
+
+## 1.7.4 补丁：0.3 上所有请求被拒「无法完成连接信任检查」
+
+- 现象：装上 1.7.3、重启 DSH 0.3.0-rc.1 后，删除 / 状态 / 预检全部返回 403「无法完成连接信任检查」，日志里是 `REJECTED(trust)`。
+- 原因：0.3 的路由声明了 `auth: 'required'`，webserver 在进入处理函数前已经用 `webserver/authorize`（connection 插件自己的 Host/Origin 围栏 + 凭据认证）放行，并把通过认证的 peer 交给处理函数。1.7.3 又在处理函数里调用一次 `connection.admit(req)`；在 cordis 4.2 下，经本插件的 context 读取的 `admit` 会访问 `connection.authentication`，抛出 `cannot get property "connection.authentication" without inject`，被兜底判为"无法完成连接信任检查"。用真实 0.3 包（cordis + dsh-client-connection）复现确认。
+- 修复（index.js `rejectUntrusted`）：处理函数拿到 webserver 交来的 peer 时，只做"必须是本机 owner"的检查，不再重复认证——与 DSH 自带的 `/api` 路由（`dsh-client-connection` 的 `handler(req, res, peer)`）做法一致。没有 peer 的旧宿主（0.2.x）仍走原来的 `requestRejection` / `admit` 围栏，异常仍然拒绝（fail closed），并把异常写进 `session-delete.log`。
+- 测试：smoke-host 0.3 模式新增回归用例（伪 `admit` 按真实 cordis 4.2 抛 `without inject`，要求 owner peer 直接通过且 `admit` 调用次数为 0）；把修复撤掉时该用例失败，报错正是「无法完成连接信任检查」。

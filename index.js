@@ -1162,6 +1162,15 @@ export function apply(ctx, config = {}) {
   /** Same trust fence the shipped routes use. Fails CLOSED. */
   const rejectUntrusted = (req, res, peer) => {
     if (rejectNonOwner(peer, res)) return true
+    // 0.3: a route with `auth: 'required'` only reaches the handler after the
+    // webserver ran `webserver/authorize` — the connection plugin's own
+    // Host/Origin fence plus credential authentication — and it hands over the
+    // admitted peer. The shipped `/api` route trusts that peer the same way.
+    // Re-admitting here is not only redundant but broken: under cordis 4.2,
+    // `connection.admit()` read through this plugin's context throws
+    // `cannot get property "connection.authentication" without inject`, which
+    // made every request fail with 「无法完成连接信任检查」.
+    if (peer !== undefined && peer !== null) return false
     const connection = serviceOf(ctx, 'connection')
     try {
       if (typeof connection?.requestRejection === 'function') {
@@ -1180,6 +1189,7 @@ export function apply(ctx, config = {}) {
       }
     } catch (error) {
       log('连接信任检查本身出错，拒绝本次请求', error)
+      void opLog(`trust check threw: ${messageOf(error)}`)
     }
     sendJson(res, 403, { error: '无法完成连接信任检查' })
     return true

@@ -447,10 +447,14 @@ const webServer = {
 let trust = 'ok'
 /** Principal kind the 0.3 `connection.admit` attaches to an admitted peer. */
 let admittedKind = 'owner'
+let admitCalls = 0
 const connection = IS_03
   ? {
       // 0.3: only `admit(request)` → `{ peer }` | `{ rejection }`.
       admit() {
+        admitCalls += 1
+        // Real cordis 4.2: `admit` read through the plugin's own context throws this.
+        if (trust === 'throw-inject') throw new Error('cannot get property "connection.authentication" without inject')
         if (trust === 'throw') throw new Error('fence exploded')
         if (trust !== 'ok') return { rejection: 401 }
         return { peer: { principal: { kind: admittedKind } } }
@@ -551,6 +555,9 @@ const check = (label, ok, detail) => {
  * ------------------------------------------------------------------------ */
 {
   const id = top()
+  // The fence only decides when the host hands over no admitted peer (0.2.x).
+  const savedPeer = handlerPeer
+  handlerPeer = undefined
   trust = 'reject'
   check('[10] a rejecting fence answers its status', (await call('GET', `/_dsh-session-clean/status?sessionId=${id}`)).status === 401)
   trust = 'throw'
@@ -562,6 +569,7 @@ const check = (label, ok, detail) => {
   check('[10] a connection without a fence API fails CLOSED', (await call('GET', `/_dsh-session-clean/status?sessionId=${id}`)).status === 403)
   noFence.dispose()
   mod.apply(makeCtx(), OPTIONS)
+  handlerPeer = savedPeer
   check('[10] POST without application/json → 415', (await call('POST', '/_dsh-session-clean/delete', { sessionId: id }, { contentType: 'text/plain' })).status === 415)
   check('[10] POST with a non-object JSON body → 400', (await call('POST', '/_dsh-session-clean/delete', '[1]')).status === 400)
   // Ids are not required to look like `session-<uuid>`: DSH stores whatever
@@ -955,11 +963,19 @@ if (IS_03) {
   const viewer = await del(V)
   check('[15] a non-owner peer handed to the handler is refused (403) and nothing is deleted', viewer.status === 403 && intactOnDisk(V), JSON.stringify(viewer.body))
   handlerPeer = { principal: { kind: 'owner' } }
+  // Regression (fixed in 1.7.4): re-admitting a webserver-admitted request made every
+  // call fail with 「无法完成连接信任检查」, because the real `admit` throws
+  // `... without inject` when read through the plugin's context.
+  trust = 'throw-inject'
+  admitCalls = 0
+  const admittedOwner = await call('GET', `/_dsh-session-clean/status?sessionId=${V}`)
+  check('[15] an owner peer handed over by the webserver is trusted without re-admission', admittedOwner.status === 200 && admitCalls === 0, JSON.stringify(admittedOwner.body))
+  trust = 'ok'
+  handlerPeer = undefined
   admittedKind = 'share-viewer'
   const admitted = await del(V)
-  check('[15] a non-owner peer from connection.admit is refused (403)', admitted.status === 403 && intactOnDisk(V))
+  check('[15] without a handler peer, a non-owner peer from connection.admit is refused (403)', admitted.status === 403 && intactOnDisk(V))
   admittedKind = 'owner'
-  handlerPeer = undefined
   check('[15] without a handler peer the connection fence still decides', (await call('GET', `/_dsh-session-clean/status?sessionId=${V}`)).status === 200)
   handlerPeer = { principal: { kind: 'owner' } }
   calls.length = 0
