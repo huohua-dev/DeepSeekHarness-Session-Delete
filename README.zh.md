@@ -45,7 +45,7 @@ dsh plugin --profile desktop remove dsh-session-clean
 
 ## 清理整个分组
 
-点侧栏底部的「清理分组」，选一个分组，点「清空」，整组会话一次性删掉。列表里还有一行「未分组」，装的是不属于任何分组的会话。
+点侧栏底部的「清理分组」，选一个分组，点「清空」——整组会话一次性删掉。列表末尾还有一行「未分组」，收着不属于任何分组的会话，同样可以清。
 
 ![清理分组面板：选一个分组，点清空](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup.png)
 
@@ -59,9 +59,9 @@ dsh plugin --profile desktop remove dsh-session-clean
 
 ![部分失败时保留分组并列出失败条目](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup-partial.png)
 
-### 两条“删分组”的路，故意分开
+### 「删分组」的两条路，是故意分开的
 
-官方「删除工作区」与本插件的面板做的是不同的事，本插件**从不替官方动作做决定**：
+官方「删除工作区」和面板的「清空」做的不是同一件事，本插件**从不替官方动作做决定**：
 
 | 你做的操作 | 会话 | 分组 |
 |---|---|---|
@@ -69,7 +69,7 @@ dsh plugin --profile desktop remove dsh-session-clean
 | 面板 → **清空** | 删除 | 保留，变成一个可以新建会话的空分组 |
 | 面板 → **清空并移除分组** | 删除 | 注销 |
 
-所以“把这个项目彻底清掉”是面板里的一个动作：选中分组 → 选「清空并移除分组」→ 确认一次（确认框仍会写明会话数量）。如果只想清掉对话、留着文件夹以后继续用，就选「清空」。
+**怎么选，一眼定**：想连分组一起清掉 → 「清空并移除分组」，确认一次即可（确认框仍会写明会话数量）；只想清掉对话、留着分组以后继续用 → 「清空」。
 
 ## 删除到底做了什么
 

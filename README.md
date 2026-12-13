@@ -51,7 +51,7 @@ dsh plugin --profile desktop remove dsh-session-clean
 
 ### Cleaning a whole workspace
 
-Click **Clean workspace** at the sidebar foot and pick a workspace — every session in it goes in one step. The list also has an **Ungrouped** row for sessions no workspace owns.
+Click **Cleanup** at the bottom of the sidebar, pick a workspace, hit **Clean** — every session in it goes in one step. The list also has an **Ungrouped** row for sessions no workspace owns; those can be cleaned too.
 
 ![The cleanup panel: pick a workspace, then Clean](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup.png)
 
@@ -65,9 +65,9 @@ Click **Clean workspace** at the sidebar foot and pick a workspace — every ses
 
 ![A partial failure keeps the group and lists what failed](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup-partial.png)
 
-### Two ways to get rid of a workspace — deliberately different
+### Two ways to remove a workspace — deliberately different
 
-The shipped **Delete workspace** action and this plugin's panel do different things, and this plugin never second-guesses the official one:
+The shipped **Delete workspace** action and the panel's **Clean** do different things, and this plugin never second-guesses the official one:
 
 | What you do | Sessions | The group |
 |---|---|---|
@@ -75,7 +75,7 @@ The shipped **Delete workspace** action and this plugin's panel do different thi
 | Panel → **Clean** | deleted | kept, as an empty group you can start sessions in |
 | Panel → **Clean and remove group** | deleted | unregistered |
 
-"Get rid of this whole project" is therefore one panel action: pick the group, choose **Clean and remove group**, confirm once (the confirmation still names the exact session count). If you only want the conversations gone but the folder kept for future work, choose **Clean**.
+**Which one to pick:** to remove the workspace along with its sessions, choose **Clean and remove group** and confirm once (the confirmation still names the exact session count); to only clear the conversations and keep the group for future work, choose **Clean**.
 
 ### What deleting actually does
 
@@ -131,7 +131,7 @@ Until the DSH process exits, an idle Agent object stays in memory — DSH offers
 - **Host half** (`index.js`): a private `/_dsh-session-clean` route (its disposer owned by `ctx.effect`, so disable / reload is safe) deletes in one order — ① collect the subagent subtree from `sessionPersistence.list()` headers (`origin: 'subagent'` along `parentSession`), forks only counted (0.2.2 dropped `parentSession` from ordinary forks, so that count reflects the 0.2.1 shape; a fork is never deleted either way) → ② run the official `workspace/session-activity` admission (turn / subagent / job / schedule) plus `agent.status` for every member; activity answers 409 → ③ `workspaceRegistry.archiveSession(id, { stopActivity })` stops work, drops the pin and freezes the session; with stop it polls until activity drains → ④ reminders removed through the schedule service (0.2.1 `delete({sessionId, id})` and 0.2.2 `edit({id, action: 'delete'})` are both handled, and the catalog's `sessionId` moved into `target.sessionId` in 0.2.2) → ⑤ resident members flushed then unloaded, leaf first → ⑥ `WorkspaceEntity.detachSession` → ⑦ erase the log directory (from the backend's `locate` / `root`), `session_projcache` record and spill directory, each with bounded retries → ⑧ `unarchiveSession` once a member is gone. The registry is touched **only through its public methods**: a raw storage-domain write is overwritten by the registry's cached state on its next official write.
 - **Unloading a resident session** uses the framework's own teardown primitive, `SessionStore.liveEntryFor(session).detach()` — the same `store.delete` + `session/disposed` an owner's unload performs. That event is what the session controller turns into `api-session/removed`, which makes the browser drop the row for real and closes the session's log writer, so the transcript cannot be re-persisted. `liveEntryFor` / `detachEntered` are internal (absent from the generated API catalog), so each step is capability-probed; a failure keeps the member archived as a reported hide (`hidden: true`) instead of a silent lie, and the startup self-heal clears that marker through `unarchiveSession` after a restart.
 - **The projection cache needs its own handling**: it is a self-healing write-behind cache whose real domain table is `sessions`, keyed by the full session id. Removing the key through the live domain — not just the backing file — is what stops the next checkpoint from recreating the document.
-- No `app.asar` patching and no overriding of official loader rows, so DSH upgrades are safe.
+- **Upgrades stay safe**: no `app.asar` patching and no overriding of official loader rows.
 
 ---
 
@@ -177,7 +177,7 @@ dsh plugin --profile desktop remove dsh-session-clean
 
 ### 清理整个分组
 
-点侧栏底部的「清理分组」，选一个分组，点「清空」，整组会话一次性删掉。列表里还有一行「未分组」，装的是不属于任何分组的会话。
+点侧栏底部的「清理分组」，选一个分组，点「清空」——整组会话一次性删掉。列表末尾还有一行「未分组」，收着不属于任何分组的会话，同样可以清。
 
 ![清理分组面板：选一个分组，点清空](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup.png)
 
@@ -189,9 +189,9 @@ dsh plugin --profile desktop remove dsh-session-clean
 
 ![清空确认框](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup-confirm.png) ![清理完成](https://raw.githubusercontent.com/huohua-dev/DeepSeekHarness-Session-Delete/main/docs/demo-cleanup-done.png)
 
-### 两条“删分组”的路，故意分开
+### 「删分组」的两条路，是故意分开的
 
-官方「删除工作区」与本插件的面板做的是不同的事，本插件**从不替官方动作做决定**：
+官方「删除工作区」和面板的「清空」做的不是同一件事，本插件**从不替官方动作做决定**：
 
 | 你做的操作 | 会话 | 分组 |
 |---|---|---|
@@ -199,7 +199,7 @@ dsh plugin --profile desktop remove dsh-session-clean
 | 面板 → **清空** | 删除 | 保留，变成一个可以新建会话的空分组 |
 | 面板 → **清空并移除分组** | 删除 | 注销 |
 
-所以“把这个项目彻底清掉”是面板里的一个动作：选中分组 → 选「清空并移除分组」→ 确认一次（确认框仍会写明会话数量）。如果只想清掉对话、留着文件夹以后继续用，就选「清空」。
+**怎么选，一眼定**：想连分组一起清掉 → 「清空并移除分组」，确认一次即可（确认框仍会写明会话数量）；只想清掉对话、留着分组以后继续用 → 「清空」。
 
 ### 删除到底做了什么
 
