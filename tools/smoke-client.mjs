@@ -112,6 +112,18 @@ check('client exposes the helpers and keeps inject/apply', typeof exportsOf.appl
   check('a row without an id still resolves through the map key',
     bucketSessions({ 'session-c': { origin: undefined } }, new Set()).ungrouped[0] === 'session-c')
   check('an empty list yields empty buckets', bucketSessions(undefined, new Set()).ungrouped.length === 0)
+  // 0.3: side conversations (`origin: 'side'`) are not sidebar rows either; the
+  // Host deletes them with their source, and a rewind child is its own row.
+  const withSide = bucketSessions({
+    ...rows,
+    'session-side': { id: 'session-side', origin: 'side', parentId: 'session-a' },
+    'session-rewind': { id: 'session-rewind', origin: 'rewind', parentId: 'session-a' },
+  }, new Set(['session-b']))
+  check('[13] a side conversation rides with its source and is never counted as ungrouped',
+    withSide.subagents.get('session-side') === 'session-a' && !withSide.ungrouped.includes('session-side'), JSON.stringify(withSide))
+  check('[13] a rewind child stays a row of its own', withSide.ungrouped.includes('session-rewind') && !withSide.subagents.has('session-rewind'))
+  const sentWithSide = selectTopLevel(['session-a', 'session-side', 'session-b'], withSide.subagents)
+  check('[13] a batch with the source does not send its side conversation separately', sentWithSide.length === 2 && !sentWithSide.includes('session-side'))
 }
 {
   const target = { workspaceId: 'group', sessionIds: ['a', 'b'] }

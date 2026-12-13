@@ -10,16 +10,19 @@
  *   POST /_dsh-session-clean/precheck {sessionIds}   → bulk pre-flight, one
  *        activity report per id (no 200 cap; 5000 hard limit);
  *   POST /_dsh-session-clean/delete {sessionId, stopActivity?}
- *        → { ok, deleted, removedPaths, workspaces, unloaded, hidden,
- *            forksKept, errors }.
+ *        → { ok, deleted, removedPaths, workspaces, reminders, autoResume,
+ *            unloaded, resident, hidden, sides, forksKept, errors }.
  *
- * A deletion covers one top-level session AND its subagent subtree (every
- * descendant whose header says `origin: 'subagent'`, at any depth — a
- * `subagent_fork` child carries a full copy of its parent's history). A user
- * fork is an independent conversation and is never deleted; it is only
- * counted. 0.2.1 recorded it as `parentSession` without the subagent origin,
- * 0.2.2 dropped `parentSession` from ordinary forks — either way it sits
- * outside the subtree, and the count only reflects the 0.2.1 shape.
+ * A deletion covers one top-level session AND its dependent subtree: every
+ * descendant whose header says `origin: 'subagent'` (at any depth — a
+ * `subagent_fork` child carries a full copy of its parent's history), plus
+ * every `origin: 'side'` side conversation, which DSH hides from the sidebar
+ * and lists only from its source session, so it would be orphaned otherwise.
+ * A user fork (and a `rewind` child, which is its own sidebar row) is an
+ * independent conversation and is never deleted; it is only counted. 0.2.1
+ * recorded forks as `parentSession` without an origin, 0.2.2 dropped
+ * `parentSession` from ordinary forks — either way they sit outside the
+ * subtree, and the count only reflects lineage that is still recorded.
  *
  * The delete path, in order:
  *
@@ -34,23 +37,31 @@
  *      activity report to drain;
  *   3. every reminder bound to a member (active AND the leftover ones —
  *      0.2.1 `inactive`, 0.2.2 `paused` / `ended`) is removed through the
- *      schedule service;
+ *      schedule service; a startup auto-resume marker (`session_auto_resume`
+ *      `running` table) is dropped through its open domain, so a deleted
+ *      session is never offered for resumption again;
  *   4. resident members are flushed and then detached from the live store
  *      (leaf first) — the one step resting on internals, see
  *      {@link unloadLiveSession};
  *   5. members leave every workspace account through `WorkspaceEntity
  *      .detachSession` — never a raw storage-domain write, so the registry's
  *      cached state can never resurrect an id later;
- *   6. durable payload: the session directory (from the persistence backend's
- *      own `locate`/`root`), the `session_projcache` record, the spill
- *      directory — each removal retried a bounded number of times;
+ *   6. durable payload: the session directory (from the listing's `location`,
+ *      the backend's own `locate`/`root`, or a root scan), the
+ *      `session_projcache` record, the spill directory — each removal retried
+ *      a bounded number of times; then `sessionPersistence.stat` must no
+ *      longer report the member, or it counts as failed (a non-JSONL store);
  *   7. fully removed members are unarchived again (the registry tolerates
  *      gone ids); a member that is still resident stays archived as an honest
  *      "hidden until restart" fallback, and the response says `hidden: true`.
  *
  * Runtime contracts verified against app.asar 0.2.1-rc.3 and 0.2.2-rc.1
  * (0.2.2 rewrote the schedule service: `delete` → `edit({action:'delete'})`
- * and `sessionId` → `target.sessionId`; both shapes are handled).
+ * and `sessionId` → `target.sessionId`; both shapes are handled), and against
+ * the 0.3.0-rc.1 sources (session store split into `dsh-session-store`,
+ * Session data / persisted write handles, listing snapshots with a public
+ * `location`, `connection.admit` peers with a principal, route auth that
+ * defaults to `required`). See docs/compat-0.3.0.md.
  */
 
 import { homedir, tmpdir } from 'node:os'
@@ -114,6 +125,10 @@ const dshHome = () => {
 
 /** Projection-cache per-record documents (`<storages>/session_projcache/sessions/<id>.json`). */
 const projcacheSessionsDir = () => join(dshHome(), 'storages', 'session_projcache', 'sessions')
+
+/** Storage domain of `@deepseek-ai/dsh-session-auto-resume` and its per-session marker table. */
+const AUTO_RESUME_DOMAIN = 'session_auto_resume'
+const AUTO_RESUME_TABLE = 'running'
 
 /**
  * Directory holding the spill backend's private per-process roots. The real
@@ -268,18 +283,26 @@ async function unloadLiveSession(ctx, sessionId) {
 function createHeaderIndex(ctx, cacheMs) {
   let cached
   return {
-    /** @returns {Promise<{headers: Map<string, object>, fallback?: {stored: Map<string, object>, message: string}}>} one header snapshot and its provenance. */
+    /**
+     * @returns {Promise<{headers: Map<string, object>, locations: Map<string, string>, fallback?: {stored: Map<string, object>, message: string}}>}
+     *   one header snapshot, the artefact path each listed session reported
+     *   (0.3 listings carry a public `location`), and its provenance.
+     */
     async load({ fresh = false } = {}) {
       const persistence = serviceOf(ctx, 'sessionPersistence')
       if (typeof persistence?.list !== 'function') throw httpError(503, '会话持久化服务不可用，无法确认要删除的范围')
       if (fresh || cached === undefined || Date.now() - cached.at > cacheMs) {
         let stored, fallback
+        const locations = new Map()
         try {
           const snapshots = await persistence.list()
           stored = new Map()
           for (const snapshot of snapshots ?? []) {
             const header = snapshot?.header
-            if (typeof header?.id === 'string') stored.set(header.id, header)
+            if (typeof header?.id !== 'string') continue
+            stored.set(header.id, header)
+            const path = snapshot?.location?.path
+            if (typeof path === 'string' && isAbsolute(path)) locations.set(header.id, path)
           }
         } catch (error) {
           // A broken backend listing need not block deletion of readable logs.
@@ -288,9 +311,9 @@ function createHeaderIndex(ctx, cacheMs) {
           stored = await scanStoredHeaders(sessionsRoot(ctx))
           fallback = { stored, message }
         }
-        cached = { at: Date.now(), stored, fallback }
+        cached = { at: Date.now(), stored, fallback, locations }
       }
-      const { stored, fallback } = cached
+      const { stored, fallback, locations } = cached
       const headers = new Map(stored)
       const sessions = serviceOf(ctx, 'sessions')
       try {
@@ -301,11 +324,14 @@ function createHeaderIndex(ctx, cacheMs) {
       } catch {
         /* the live union is an addition, not a requirement */
       }
-      return { headers, fallback }
+      return { headers, locations, fallback }
     },
     forget(ids) {
       if (cached === undefined) return
-      for (const id of ids) cached.stored.delete(id)
+      for (const id of ids) {
+        cached.stored.delete(id)
+        cached.locations.delete(id)
+      }
     },
     /** Drop the snapshot so the next load re-lists (a session appeared or went away). */
     invalidate() {
@@ -377,12 +403,24 @@ async function readStoredHeader(dir, id) {
 const isSubagentHeader = (header) => header?.origin === 'subagent' && typeof header?.parentSession === 'string'
 
 /**
- * The root plus every `origin: 'subagent'` descendant (any depth, loops
- * visited once), root first. Forks — lineage without the subagent origin —
- * are counted, never collected.
+ * A side conversation (`origin: 'side'`, 0.2.2+ format v4): forked from its
+ * source session, which records itself as `parentSession`. DSH keeps it out
+ * of the sidebar and lists it only from that source, so it belongs to the
+ * source's subtree the way a subagent does.
+ */
+const isSideHeader = (header) => header?.origin === 'side' && typeof header?.parentSession === 'string'
+
+/** A descendant that is deleted together with its parent. */
+const isDependentHeader = (header) => isSubagentHeader(header) || isSideHeader(header)
+
+/**
+ * The root plus every dependent descendant — `origin: 'subagent'` at any
+ * depth and `origin: 'side'` side conversations with their own subagents —
+ * (loops visited once), root first. Forks — lineage with neither origin,
+ * `rewind` children included — are counted, never collected.
  * @param {Map<string, object>} headers - the header index.
  * @param {string} rootId - the top-level session.
- * @returns {{ members: string[], forks: string[] }}
+ * @returns {{ members: string[], forks: string[], sides: string[] }}
  */
 function collectSubtree(headers, rootId) {
   const { children, lineageChildren } = lineageOf(headers)
@@ -401,10 +439,11 @@ function collectSubtree(headers, rootId) {
   const forks = []
   for (const id of members) {
     for (const header of lineageChildren.get(id) ?? []) {
-      if (!isSubagentHeader(header) && !seen.has(header.id)) forks.push(header.id)
+      if (!isDependentHeader(header) && !seen.has(header.id)) forks.push(header.id)
     }
   }
-  return { members, forks }
+  const sides = members.filter((id) => id !== rootId && isSideHeader(headers.get(id)))
+  return { members, forks, sides }
 }
 
 /** Parent → children indexes, built once per header snapshot (a bulk pre-flight reuses them). */
@@ -419,7 +458,7 @@ function lineageOf(headers) {
     const all = lineageChildren.get(header.parentSession) ?? []
     all.push(header)
     lineageChildren.set(header.parentSession, all)
-    if (!isSubagentHeader(header)) continue
+    if (!isDependentHeader(header)) continue
     const siblings = children.get(header.parentSession) ?? []
     siblings.push(header.id)
     children.set(header.parentSession, siblings)
@@ -531,10 +570,19 @@ function sessionsRoot(ctx) {
   return join(dshHome(), 'sessions')
 }
 
-/** Session directories for one id: the backend's own `locate(header)` plus a root scan. */
-async function sessionDirsOf(ctx, id, header) {
+/**
+ * Session directories for one id: the artefact location the listing
+ * reported (public since 0.3), the backend's own `locate(header)` (an
+ * internal method on 0.2.x), plus a root scan. Every candidate must be a
+ * `<root>/<project>/<id>` directory.
+ */
+async function sessionDirsOf(ctx, id, header, location) {
   const root = sessionsRoot(ctx)
   const dirs = new Set()
+  if (typeof location === 'string') {
+    const dir = dirname(location)
+    if (isSessionDirOf(root, dir, id) && existsSync(dir)) dirs.add(dir)
+  }
   const persistence = serviceOf(ctx, 'sessionPersistence')
   if (header !== undefined && typeof persistence?.locate === 'function') {
     try {
@@ -558,6 +606,41 @@ async function sessionDirsOf(ctx, id, header) {
     if (existsSync(dir)) dirs.add(dir)
   }
   return [...dirs]
+}
+
+/**
+ * Ask the persistence backend whether it still stores a member the plugin
+ * believes it erased. A file-backed (JSONL) backend that still reports an
+ * artefact `location` kept a file outside the directories the plugin may
+ * remove; a backend without per-session directories (the opt-in SQLite
+ * store) keeps the session in its own database, which the plugin cannot
+ * delete. Either way the member is reported as failed — never as deleted.
+ * A pending, never-materialized JSONL session reports no location and passes.
+ * @param {Set<string>} payloadFailed - members already failed; extended in place.
+ */
+async function verifyNotStored(ctx, members, payloadFailed, errors) {
+  const persistence = serviceOf(ctx, 'sessionPersistence')
+  if (typeof persistence?.stat !== 'function') return
+  const fileBacked = typeof persistence.root === 'string'
+  for (const id of members) {
+    if (payloadFailed.has(id)) continue
+    let still
+    try {
+      still = await persistence.stat(id)
+    } catch (error) {
+      void opLog(`verify ${id} skipped: ${messageOf(error)}`)
+      continue
+    }
+    if (still === undefined || still === null || (fileBacked && still.location === undefined)) continue
+    payloadFailed.add(id)
+    errors.push({
+      sessionId: id,
+      step: 'still-stored',
+      message: typeof still.location?.path === 'string'
+        ? `会话数据仍在 ${still.location.path}`
+        : '会话持久化后端仍保存着这个会话（非 JSONL 存储，本插件无法删除）',
+    })
+  }
 }
 
 /** Delete the projection-cache record through its live domain, then its backing file. */
@@ -604,6 +687,42 @@ async function eraseSpill(sessionId, options, errors) {
       removed.push(target)
     } catch (error) {
       errors.push({ sessionId, step: 'spill', message: messageOf(error) })
+    }
+  }
+  return removed
+}
+
+/* ------------------------------------------------------------------------ *
+ * Startup auto-resume markers
+ * ------------------------------------------------------------------------ */
+
+/**
+ * Drop the `@deepseek-ai/dsh-session-auto-resume` marker of every member.
+ * The service keeps one `running` row per session whose latest turn was open
+ * or interrupted and offers those sessions for resumption at the next start
+ * (an `ask` policy keeps an undecided row across restarts), so a deleted
+ * session would otherwise come back as a failed resumption. The row is
+ * removed through the domain the service itself opened — the same in-memory
+ * state it reads — and only when present. Best effort: a miss is logged, it
+ * never fails the deletion.
+ * @returns {Promise<string[]>} the members whose marker was removed.
+ */
+async function eraseAutoResumeMarkers(ctx, members) {
+  let table
+  try {
+    const domain = serviceOf(ctx, 'storageDomain')?.get?.(AUTO_RESUME_DOMAIN)
+    table = typeof domain?.table === 'function' ? domain.table(AUTO_RESUME_TABLE) : undefined
+  } catch {
+    table = undefined
+  }
+  if (typeof table?.get !== 'function' || typeof table?.delete !== 'function') return []
+  const removed = []
+  for (const id of members) {
+    try {
+      if (table.get(id) === undefined) continue
+      if (await table.delete(id)) removed.push(id)
+    } catch (error) {
+      void opLog(`auto-resume marker ${id} not removed: ${messageOf(error)}`)
     }
   }
   return removed
@@ -746,15 +865,15 @@ async function loadHeadersFor(ctx, state, sessionId) {
 async function deleteSession(ctx, state, rootId, stopActivity) {
   const { options } = state
   const registry = registryOf(ctx)
-  const { headers, fallback } = await loadHeadersFor(ctx, state, rootId)
+  const { headers, locations, fallback } = await loadHeadersFor(ctx, state, rootId)
   const rootKnown = headers.has(rootId) || isResident(ctx, rootId)
-  const { members, forks } = collectSubtree(headers, rootId)
+  const { members, forks, sides } = collectSubtree(headers, rootId)
   const known = members.filter((id) => headers.has(id) || isResident(ctx, id))
   const errors = []
 
   // 1. Busy gate over the whole subtree.
   const active = await subtreeActivity(ctx, members)
-  void opLog(`delete ${rootId} members=${members.length} forks=${forks.length} active=${active.map((entry) => `${entry.sessionId}:${entry.activity.map((a) => a.kind).join('+')}`).join(',') || '-'} stop=${stopActivity}`)
+  void opLog(`delete ${rootId} members=${members.length} sides=${sides.length} forks=${forks.length} active=${active.map((entry) => `${entry.sessionId}:${entry.activity.map((a) => a.kind).join('+')}`).join(',') || '-'} stop=${stopActivity}`)
   if (active.length > 0 && !stopActivity) {
     return { status: 409, body: { ok: false, code: 'active', error: '会话仍有进行中的工作，无法删除', active } }
   }
@@ -845,8 +964,10 @@ async function deleteSession(ctx, state, rootId, stopActivity) {
     throw httpError(503, '会话已加载但未能归档，本次未删除')
   }
 
-  // 3. Reminders bound to any member, ended ones included.
+  // 3. Reminders bound to any member, ended ones included; then the startup
+  //    auto-resume markers.
   const reminders = await eraseReminders(ctx, members, errors)
+  const autoResume = await eraseAutoResumeMarkers(ctx, members)
 
   // 4. Flush, then unload resident members — leaf first.
   const unloaded = []
@@ -871,7 +992,7 @@ async function deleteSession(ctx, state, rootId, stopActivity) {
   const removedPaths = []
   const payloadFailed = new Set()
   for (const id of members) {
-    for (const dir of await sessionDirsOf(ctx, id, headers.get(id))) {
+    for (const dir of await sessionDirsOf(ctx, id, headers.get(id), locations?.get(id))) {
       try {
         await removeWithRetry(dir, options, true)
         removedPaths.push(dir)
@@ -883,6 +1004,7 @@ async function deleteSession(ctx, state, rootId, stopActivity) {
     removedPaths.push(...(await eraseProjcache(ctx, id, options, errors)))
     removedPaths.push(...(await eraseSpill(id, options, errors)))
   }
+  await verifyNotStored(ctx, members, payloadFailed, errors)
 
   // 7. Gone members leave the archive set; resident ones stay hidden.
   const stillResident = members.filter((id) => isResident(ctx, id))
@@ -899,7 +1021,7 @@ async function deleteSession(ctx, state, rootId, stopActivity) {
   state.headers.forget(deleted)
 
   const hidden = stillResident.length > 0
-  void opLog(`deleted ${rootId}: members=${deleted.length} paths=${removedPaths.length} unloaded=${unloaded.length} hidden=${hidden} reminders=${reminders.length} errors=${errors.map((e) => `${e.sessionId}:${e.step}`).join(',') || '-'}`)
+  void opLog(`deleted ${rootId}: members=${deleted.length} paths=${removedPaths.length} unloaded=${unloaded.length} hidden=${hidden} reminders=${reminders.length} autoResume=${autoResume.length} errors=${errors.map((e) => `${e.sessionId}:${e.step}`).join(',') || '-'}`)
   return {
     status: 200,
     body: {
@@ -910,11 +1032,13 @@ async function deleteSession(ctx, state, rootId, stopActivity) {
       removedPaths,
       workspaces,
       reminders,
+      autoResume,
       unloaded,
       resident: stillResident,
       ...(archiveSkipped.length === 0 ? {} : { archiveSkipped }),
       live: stillResident.includes(rootId),
       hidden,
+      sides: sides.length,
       forksKept: forks.length,
       errors,
     },
@@ -1023,8 +1147,21 @@ export function apply(ctx, config = {}) {
     },
   }
 
+  /**
+   * A peer that speaks for anyone but the local owner (0.3 principals, e.g. a
+   * LiveShare `share-viewer`) may not delete: the shipped exact routes apply
+   * the same owner-only rule. A peer without a principal (0.2.x) passes.
+   */
+  const rejectNonOwner = (peer, res) => {
+    const kind = peer?.principal?.kind
+    if (kind === undefined || kind === 'owner') return false
+    sendJson(res, 403, { error: '只有本机所有者可以删除会话' })
+    return true
+  }
+
   /** Same trust fence the shipped routes use. Fails CLOSED. */
-  const rejectUntrusted = (req, res) => {
+  const rejectUntrusted = (req, res, peer) => {
+    if (rejectNonOwner(peer, res)) return true
     const connection = serviceOf(ctx, 'connection')
     try {
       if (typeof connection?.requestRejection === 'function') {
@@ -1035,7 +1172,9 @@ export function apply(ctx, config = {}) {
       }
       if (typeof connection?.admit === 'function') {
         const admission = connection.admit(req)
-        if (admission !== null && typeof admission === 'object' && !('rejection' in admission)) return false
+        if (admission !== null && typeof admission === 'object' && !('rejection' in admission)) {
+          return rejectNonOwner(admission.peer, res)
+        }
         sendJson(res, Number(admission?.rejection) || 403, { error: '未通过连接信任检查' })
         return true
       }
@@ -1046,8 +1185,9 @@ export function apply(ctx, config = {}) {
     return true
   }
 
-  const handler = async (req, res) => {
-    if (rejectUntrusted(req, res)) {
+  // 0.3 hands the admitted peer to the handler (route auth `required`).
+  const handler = async (req, res, peer) => {
+    if (rejectUntrusted(req, res, peer)) {
       void opLog(`REJECTED(trust) ${req.method} ${String(req.url).split('?')[0]}`)
       return
     }
@@ -1058,7 +1198,7 @@ export function apply(ctx, config = {}) {
         if (req.method !== 'GET') throw httpError(405, '只支持 GET')
         const sessionId = requireSessionId(url.searchParams.get('sessionId') ?? '')
         const { headers } = await loadHeadersFor(ctx, state, sessionId)
-        const { members, forks } = collectSubtree(headers, sessionId)
+        const { members, forks, sides } = collectSubtree(headers, sessionId)
         const active = await subtreeActivity(ctx, members)
         const rootActivity = active.find((entry) => entry.sessionId === sessionId)?.activity ?? []
         sendJson(res, 200, {
@@ -1067,7 +1207,8 @@ export function apply(ctx, config = {}) {
           activity: rootActivity,
           active,
           resident: isResident(ctx, sessionId),
-          subagents: members.length - 1,
+          subagents: members.length - 1 - sides.length,
+          sides: sides.length,
           forks: forks.length,
         })
         return
@@ -1084,9 +1225,9 @@ export function apply(ctx, config = {}) {
         const sessions = []
         for (let start = 0; start < ids.length; start += PRECHECK_CHUNK) {
           for (const sessionId of ids.slice(start, start + PRECHECK_CHUNK)) {
-            const { members } = collectSubtree(headers, sessionId)
+            const { members, sides } = collectSubtree(headers, sessionId)
             const active = await subtreeActivity(ctx, members)
-            sessions.push({ sessionId, busy: active.length > 0, active, subagents: members.length - 1 })
+            sessions.push({ sessionId, busy: active.length > 0, active, subagents: members.length - 1 - sides.length, sides: sides.length })
           }
           await new Promise((resolve) => setImmediate(resolve))
         }
@@ -1121,7 +1262,9 @@ export function apply(ctx, config = {}) {
   // instead (the cordis convention): a bare registration would squat on the
   // webserver prefix table for the life of the process and make every later
   // update or reinstall fail with "duplicate prefix route".
-  const route = { kind: 'prefix', path: ROUTE_PREFIX, handler }
+  // `auth: 'required'` is the 0.3 default spelled out: only an authenticated
+  // peer reaches the handler. Older hosts ignore the field.
+  const route = { kind: 'prefix', path: ROUTE_PREFIX, handler, auth: 'required' }
   let routeDisposer
   if (typeof ctx.effect === 'function') ctx.effect(() => server.register(route), `session-delete: ${ROUTE_PREFIX}`)
   else routeDisposer = server.register(route)

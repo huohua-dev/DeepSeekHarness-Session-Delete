@@ -13,6 +13,18 @@
 // The default is the current upstream (0.2.2); run with
 // `DSH_SMOKE_SCHEDULE=0.2.1 node tools/smoke-host.mjs` for the older one.
 //
+// `node tools/smoke-host.mjs 0.3.0-rc.1` switches the host surfaces to the
+// 0.3.0-rc.1 shapes (schedule as 0.2.2):
+//   - `sessionPersistence.list()` snapshots carry the public `location`, and
+//     the backend's `locate` is not reachable;
+//   - `ctx.sessions.liveEntryFor()` returns the 0.3 entry (with `detach`);
+//   - `connection` only offers `admit(req)` → `{peer}` | `{rejection}`, and the
+//     webserver hands the admitted peer (with a `principal`) to the handler;
+//   - the registry dispatches `workspace/session-archived` after an archive
+//     and `workspace/session-unarchiving` before an unarchive.
+// Side conversations (`origin: 'side'`) and the `session_auto_resume`
+// markers are exercised in every mode: the code probes, it does not branch.
+//
 // Pinned behaviours (numbers follow the 1.7.0 audit list):
 //   1  busy gate = `workspace/session-activity` waterfall + agent.status
 //   2  subagent subtree (nested, seeded) deleted; user forks kept + counted
@@ -27,6 +39,9 @@
 //   10 trust check fails closed; POST requires application/json
 //   11 degraded unload → stays archived (hidden) via the registry, cache re-purged
 //   12 async log, rotation past 1 MiB, no titles
+//   13 side conversations go with their source; rewind children / forks stay
+//   14 auto-resume markers of members are dropped, others kept
+//   15 (0.3) route auth `required`, owner-only principal, unarchiving event
 import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, chmodSync, statSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { zstdCompressSync } from 'node:zlib'
@@ -52,10 +67,15 @@ const bare = () => randomUUID()
 const spillDirName = (id) => `session-${createHash('sha256').update(id).digest('hex').slice(0, 12)}`
 const projectKey = (cwd) => `--${cwd.replace(/[\\/]+/g, '-').replace(/^-+/, '')}--`
 
-/* The upstream schedule contract the fake host emulates (see the header).
+/* The host contract the fake host emulates (see the header).
    `node tools/smoke-host.mjs 0.2.1` or DSH_SMOKE_SCHEDULE=0.2.1 selects the
-   older contract; anything else means the current upstream (0.2.2). */
-const SCHEDULE_CONTRACT = (process.argv[2] ?? process.env.DSH_SMOKE_SCHEDULE) === '0.2.1' ? '0.2.1' : '0.2.2'
+   older schedule contract; `0.3…` selects the 0.3.0-rc.1 surfaces; anything
+   else means 0.2.2. */
+const CONTRACT_ARG = String(process.argv[2] ?? process.env.DSH_SMOKE_SCHEDULE ?? '')
+const HOST_CONTRACT = CONTRACT_ARG === '0.2.1' ? '0.2.1' : CONTRACT_ARG.startsWith('0.3') ? '0.3' : '0.2.2'
+const IS_03 = HOST_CONTRACT === '0.3'
+const SCHEDULE_CONTRACT = HOST_CONTRACT === '0.2.1' ? '0.2.1' : '0.2.2'
+console.log(`fake host contract: ${HOST_CONTRACT === '0.3' ? '0.3.0-rc.1' : HOST_CONTRACT} (schedule ${SCHEDULE_CONTRACT})`)
 /** Status of a reminder that the archive stop leaves behind. */
 const LEFTOVER_STATUS = SCHEDULE_CONTRACT === '0.2.2' ? 'ended' : 'inactive'
 /** The session a stored reminder delivers to, per contract. */
@@ -74,6 +94,8 @@ const resident = new Map()
 const agents = new Map()
 const jobs = new Map()
 const tasks = new Map()
+/** `session_auto_resume` domain, `running` table: session id → marker. */
+const autoResume = new Map()
 const calls = []
 const directWrites = []
 let listCalls = 0
@@ -131,7 +153,10 @@ const intactOnDisk = (id) =>
   existsSync(dirOf(id)) && existsSync(join(PROJCACHE, `${id}.json`)) && projcache.has(id) && existsSync(spillOf(id))
 
 // ---- events: waterfall / parallel / on, as the cordis context exposes them --
-const listeners = { 'workspace/session-activity': [], 'workspace/session-stop': [] }
+const listeners = {
+  'workspace/session-activity': [], 'workspace/session-stop': [],
+  'workspace/session-archived': [], 'workspace/session-unarchiving': [],
+}
 const on = (name, fn) => listeners[name].push(fn)
 /** Plain `ctx.on` subscriptions (session/created, session/disposed…). */
 const subscriptions = new Map()
@@ -200,6 +225,9 @@ on('workspace/session-activity', async ({ sessionId }, next) => {
 on('workspace/session-stop', async ({ sessionId }) => {
   for (const task of [...tasks.values()]) if (taskSessionId(task) === sessionId && task.status === 'active') tasks.delete(task.id)
 })
+// 0.3 archive follow-up / unarchive admission (the worktree plugin listens here)
+on('workspace/session-archived', ({ sessionId }) => { calls.push(`archived-followup:${sessionId}`) })
+on('workspace/session-unarchiving', ({ sessionId }) => { calls.push(`unarchiving:${sessionId}`) })
 
 const runningAgent = (id, { stoppable = true } = {}) => {
   const agent = {
@@ -258,10 +286,22 @@ const sessionStore = {
   list: () => [...resident.values()],
   async flush(session) { calls.push(`flush:${session.id}`); return true },
   liveEntryFor(session) {
-    for (const [id, s] of resident) if (s === session) return { id, session }
+    for (const [id, s] of resident) {
+      if (s !== session) continue
+      // 0.3 entries carry their own single-shot `detach` beside the private method.
+      if (IS_03) {
+        const entry = { id, session, carrier: {}, announcement: 'complete', appending: false, detachRequested: false }
+        entry.detach = () => sessionStore.detachEntered(entry)
+        return entry
+      }
+      return { id, session }
+    }
     throw new Error(`session "${session?.id}" is not live in this store`)
   },
-  detachEntered(entry) { resident.delete(entry.id); calls.push(`detach:${entry.id}`); emit('session/disposed', entry.session) },
+  detachEntered(entry) {
+    if (resident.get(entry.id) !== entry.session) return // stale capability, as in 0.3
+    resident.delete(entry.id); calls.push(`detach:${entry.id}`); emit('session/disposed', entry.session)
+  },
 }
 const strippedStore = { get: sessionStore.get, list: sessionStore.list, flush: sessionStore.flush }
 
@@ -274,9 +314,24 @@ const persistence = {
   async list() {
     listCalls += 1
     if (this.failure !== null) throw new Error(this.failure)
-    return this.emptyListing ? [] : [...headers.values()].map((header) => ({ header }))
+    if (this.emptyListing) return []
+    // 0.3 snapshots name the selected artefact (public `location`).
+    return [...headers.values()].map((header) => (IS_03
+      ? { header, revision: 'r', location: { kind: 'jsonl', path: join(this.root ?? ROOT, projectKey(header.cwd ?? WORK), header.id, 'session.v4.jsonl.zstd') } }
+      : { header }))
   },
   locate(header) { return { kind: 'jsonl', path: join(ROOT, projectKey(header.cwd), header.id, 'session.v4.jsonl.zstd') } },
+}
+// 0.3: `locate` is a private backend method; the plugin must not need it.
+if (IS_03) delete persistence.locate
+// 0.3 `stat(id)`: a snapshot (with the artefact location) while the log file exists.
+if (IS_03) {
+  persistence.stat = async function (id) {
+    const header = headers.get(id)
+    if (header === undefined) return undefined
+    const path = join(this.root, projectKey(header.cwd ?? WORK), id, 'session.v4.jsonl.zstd')
+    return existsSync(path) ? { header, revision: 'r', location: { kind: 'jsonl', path } } : undefined
+  }
 }
 
 // ---- workspace registry (public surface of dsh-workspace 0.2.1) ----------------
@@ -306,11 +361,13 @@ const registry = {
       }
       this.state = { ...this.state, archivedSessionIds: [...this.state.archivedSessionIds, id], pinnedSessionIds: this.state.pinnedSessionIds.filter((x) => x !== id) }
       if (options.stopActivity === true) await parallel('workspace/session-stop', { sessionId: id })
+      if (IS_03) await parallel('workspace/session-archived', { sessionId: id })
     })
   },
   unarchiveSession(id) {
     return this.queue(async () => {
       calls.push(`unarchive:${id}`)
+      if (IS_03 && this.state.archivedSessionIds.includes(id)) await parallel('workspace/session-unarchiving', { sessionId: id })
       this.state = { ...this.state, archivedSessionIds: this.state.archivedSessionIds.filter((x) => x !== id) }
     })
   },
@@ -362,6 +419,17 @@ const storageDomain = {
         },
       }
     }
+    if (name === 'session_auto_resume') {
+      return {
+        table(t) {
+          if (t !== 'running') throw new Error('no table ' + t)
+          return {
+            get: (k) => autoResume.get(k),
+            async delete(k) { calls.push(`autoResume.delete:${k}`); return autoResume.delete(k) },
+          }
+        },
+      }
+    }
     return undefined
   },
 }
@@ -377,13 +445,24 @@ const webServer = {
 }
 
 let trust = 'ok'
-const connection = {
-  requestRejection() {
-    if (trust === 'ok') return undefined
-    if (trust === 'throw') throw new Error('fence exploded')
-    return 401
-  },
-}
+/** Principal kind the 0.3 `connection.admit` attaches to an admitted peer. */
+let admittedKind = 'owner'
+const connection = IS_03
+  ? {
+      // 0.3: only `admit(request)` → `{ peer }` | `{ rejection }`.
+      admit() {
+        if (trust === 'throw') throw new Error('fence exploded')
+        if (trust !== 'ok') return { rejection: 401 }
+        return { peer: { principal: { kind: admittedKind } } }
+      },
+    }
+  : {
+      requestRejection() {
+        if (trust === 'ok') return undefined
+        if (trust === 'throw') throw new Error('fence exploded')
+        return 401
+      },
+    }
 
 function makeCtx(overrides = {}) {
   const disposers = []
@@ -404,6 +483,8 @@ function makeCtx(overrides = {}) {
 const OPTIONS = { stopTimeoutMs: 400, stopPollMs: 20, removeAttempts: 5, removeRetryMs: 60, residualPurgeMs: 120, headerCacheMs: 5000 }
 const mod = await import('../index.js')
 
+/** The peer a 0.3 webserver hands to an admitted handler. */
+let handlerPeer = IS_03 ? { principal: { kind: 'owner' } } : undefined
 function call(method, url, body, { contentType = 'application/json' } = {}) {
   return new Promise((resolve) => {
     const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
@@ -417,7 +498,7 @@ function call(method, url, body, { contentType = 'application/json' } = {}) {
       setHeader(k, v) { this.headers[k] = v },
       end(text) { resolve({ status: this.statusCode, body: text ? JSON.parse(text) : null }) },
     }
-    Promise.resolve(routes.get('/_dsh-session-clean')?.handler(req, res)).catch((error) => resolve({ status: -1, body: { error: String(error) } }))
+    Promise.resolve(routes.get('/_dsh-session-clean')?.handler(req, res, handlerPeer)).catch((error) => resolve({ status: -1, body: { error: String(error) } }))
   })
 }
 const del = (sessionId, extra = {}) => call('POST', '/_dsh-session-clean/delete', { sessionId, ...extra })
@@ -835,12 +916,88 @@ if (typeof process.getuid === 'function' && process.getuid() === 0) {
 }
 
 /* ------------------------------------------------------------------------ *
+ * 13 + 14. side conversations and auto-resume markers
+ * ------------------------------------------------------------------------ */
+{
+  const S = addSession(top(), { live: true })
+  const S_SUB = addSession(bare(), { parentSession: S, origin: 'subagent' })
+  // A side conversation names its source as parentSession and is not a sidebar row.
+  const S_SIDE = addSession(top(), { parentSession: S, origin: 'side', isSeeded: true })
+  const S_SIDE_SUB = addSession(bare(), { parentSession: S_SIDE, origin: 'subagent' })
+  const S_FORK = addSession(top(), { parentSession: S, isSeeded: true })
+  const S_REWIND = addSession(top(), { parentSession: S, origin: 'rewind', isSeeded: true })
+  emit('session/created', { id: S })
+  autoResume.set(S, { title: 'SECRET-TITLE' })
+  autoResume.set(S_SIDE, {})
+  autoResume.set(UNRELATED, {})
+  const st = await call('GET', `/_dsh-session-clean/status?sessionId=${S}`)
+  check('[13] status: 2 subagents (one under the side conversation), 1 side conversation, 2 kept forks (plain + rewind)',
+    st.status === 200 && st.body.subagents === 2 && st.body.sides === 1 && st.body.forks === 2, JSON.stringify(st.body))
+  const pre = await call('POST', '/_dsh-session-clean/precheck', { sessionIds: [S] })
+  check('[13] pre-flight reports the side conversation separately', pre.status === 200 && pre.body.sessions?.[0]?.sides === 1 && pre.body.sessions[0].subagents === 2, JSON.stringify(pre.body))
+  calls.length = 0
+  const res = await del(S)
+  check('[13] delete succeeds', res.status === 200 && res.body.ok === true, JSON.stringify(res.body))
+  check('[13] the side conversation and its subagent go with the source', [S, S_SUB, S_SIDE, S_SIDE_SUB].every((id) => res.body.deleted.includes(id) && goneOnDisk(id)) && res.body.sides === 1)
+  check('[13] the plain fork and the rewind child are kept and counted', intactOnDisk(S_FORK) && intactOnDisk(S_REWIND) && res.body.forksKept === 2 && !res.body.deleted.includes(S_FORK) && !res.body.deleted.includes(S_REWIND))
+  check('[14] auto-resume markers of members are dropped through the domain', !autoResume.has(S) && !autoResume.has(S_SIDE) && res.body.autoResume?.length === 2 && calls.includes(`autoResume.delete:${S}`))
+  check('[14] another session’s auto-resume marker is kept, and members without one are not touched', autoResume.has(UNRELATED) && !calls.includes(`autoResume.delete:${S_SUB}`))
+  autoResume.delete(UNRELATED)
+}
+
+/* ------------------------------------------------------------------------ *
+ * 15. 0.3.0-rc.1 surfaces: route auth, owner-only principal, archive events
+ * ------------------------------------------------------------------------ */
+if (IS_03) {
+  check('[15] the route declares auth: required', routes.get('/_dsh-session-clean')?.auth === 'required')
+  const V = addSession(top())
+  handlerPeer = { principal: { kind: 'share-viewer', shareId: 's' } }
+  const viewer = await del(V)
+  check('[15] a non-owner peer handed to the handler is refused (403) and nothing is deleted', viewer.status === 403 && intactOnDisk(V), JSON.stringify(viewer.body))
+  handlerPeer = { principal: { kind: 'owner' } }
+  admittedKind = 'share-viewer'
+  const admitted = await del(V)
+  check('[15] a non-owner peer from connection.admit is refused (403)', admitted.status === 403 && intactOnDisk(V))
+  admittedKind = 'owner'
+  handlerPeer = undefined
+  check('[15] without a handler peer the connection fence still decides', (await call('GET', `/_dsh-session-clean/status?sessionId=${V}`)).status === 200)
+  handlerPeer = { principal: { kind: 'owner' } }
+  calls.length = 0
+  const res = await del(V)
+  check('[15] owner deletes; archive follow-up and unarchiving admission are dispatched', res.status === 200 && res.body.ok === true && goneOnDisk(V) &&
+    calls.includes(`archived-followup:${V}`) && calls.includes(`unarchiving:${V}`) && !registry.archivedSessionIds.includes(V), JSON.stringify(res.body))
+  check('[15] the session dir came from the listing location (no backend locate)', typeof persistence.locate === 'undefined' && res.body.removedPaths.includes(dirOf(V)))
+  const L = addSession(top(), { live: true })
+  calls.length = 0
+  const live = await del(L)
+  check('[15] a resident session unloads through the 0.3 live entry', live.status === 200 && live.body.unloaded.includes(L) && !resident.has(L) && calls.includes(`detach:${L}`), JSON.stringify(live.body))
+}
+
+/* ------------------------------------------------------------------------ *
+ * 16. a backend that still stores the session is never reported as deleted
+ *     (the opt-in SQLite store has no per-session directory and no `root`)
+ * ------------------------------------------------------------------------ */
+{
+  const Z = addSession(top())
+  const saved = { root: persistence.root, stat: persistence.stat }
+  delete persistence.root
+  persistence.stat = async (id) => (id === Z ? { header: headers.get(Z), revision: 'r' } : undefined)
+  const res = await del(Z)
+  Object.assign(persistence, saved)
+  if (saved.stat === undefined) delete persistence.stat
+  check('[16] a member the backend still stores is a failure, not "deleted"',
+    res.status === 200 && res.body.ok === false && !res.body.deleted.includes(Z) && res.body.errors.some((e) => e.sessionId === Z && e.step === 'still-stored'), JSON.stringify(res.body))
+  check('[16] it stays archived (hidden), so the sidebar does not show a half-deleted row', registry.archivedSessionIds.includes(Z), JSON.stringify({ archived: registry.archivedSessionIds, body: res.body }))
+  await registry.unarchiveSession(Z)
+}
+
+/* ------------------------------------------------------------------------ *
  * 12. log: async, rotated, no titles
  * ------------------------------------------------------------------------ */
 {
   await sleep(50)
   const text = readFileSync(LOG, 'utf8')
-  check('[12] the log never carries workspace or reminder titles', !text.includes('SECRET-WORKSPACE-TITLE') && !text.includes('SECRET-REMINDER-TITLE'))
+  check('[12] the log never carries workspace, reminder or session titles', !text.includes('SECRET-WORKSPACE-TITLE') && !text.includes('SECRET-REMINDER-TITLE') && !text.includes('SECRET-TITLE'))
   writeFileSync(LOG, 'x'.repeat(1024 * 1024 + 10))
   await call('GET', `/_dsh-session-clean/status?sessionId=${UNRELATED}`)
   await del(top())

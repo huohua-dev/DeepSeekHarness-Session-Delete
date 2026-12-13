@@ -31,8 +31,9 @@ window.__ModuleLoader__.load({
         menuBusy: '会话运行中：确认框里可以先停止再删除',
         confirmTitle: '删除此会话？',
         confirmDesc: '将永久删除「{title}」的对话记录与本地数据，删除后无法恢复。',
-        confirmNote: '子代理会话会一并删除；分叉出去的会话和附件不会删除。\n删掉你正在看的会话也可以，界面会自动切到同工作区的新会话。\n万一删不彻底，会先隐藏并直接告诉你。',
+        confirmNote: '子代理会话和旁支对话会一并删除；分叉出去的会话和附件不会删除。\n删掉你正在看的会话也可以，界面会自动切到同工作区的新会话。\n万一删不彻底，会先隐藏并直接告诉你。',
         confirmSubtree: '连同它的 {n} 个子代理会话一起删除。',
+        confirmSides: '连同它的 {n} 个旁支对话（只能从这个会话打开，侧栏里看不到）一起删除。',
         confirmForks: '由此分叉的 {n} 个会话不会被删除。',
         confirmActive: '会话还有进行中的工作：{kinds}。可以先停止再删除。',
         stopAndDelete: '停止并删除',
@@ -77,15 +78,16 @@ window.__ModuleLoader__.load({
         cleanupUngrouped: '未分组',
         cleanupUngroupedHint: '不属于任何分组的会话（删掉的分组留下的、或新建时没选分组）',
         cleanupArchivedTag: '{m} 个不在列表',
-        cleanupArchivedNote: '其中 {m} 个在默认视图里看不到（已归档 / 子代理等），也会一并删除。',
+        cleanupArchivedNote: '其中 {m} 个在默认视图里看不到（已归档 / 子代理 / 旁支对话等），也会一并删除。',
       },
       en: {
         menu: 'Delete session',
         menuBusy: 'Session is running: the dialog can stop it first',
         confirmTitle: 'Delete this session?',
         confirmDesc: 'This permanently deletes “{title}” — its chat history and local data. It cannot be undone.',
-        confirmNote: 'Subagent sessions go with it; forked sessions and attachments are kept.\nDeleting the session you are viewing is fine: the view moves to a fresh session in the same workspace.\nIf a full delete is not possible, it is hidden and you are told right away.',
+        confirmNote: 'Subagent sessions and side conversations go with it; forked sessions and attachments are kept.\nDeleting the session you are viewing is fine: the view moves to a fresh session in the same workspace.\nIf a full delete is not possible, it is hidden and you are told right away.',
         confirmSubtree: 'Its {n} subagent session(s) are deleted with it.',
+        confirmSides: 'Its {n} side conversation(s) (opened only from this session, never listed in the sidebar) are deleted with it.',
         confirmForks: '{n} session(s) forked from it will be kept.',
         confirmActive: 'The session still has work in progress: {kinds}. You can stop it and delete.',
         stopAndDelete: 'Stop and delete',
@@ -130,7 +132,7 @@ window.__ModuleLoader__.load({
         cleanupUngrouped: 'Ungrouped',
         cleanupUngroupedHint: 'Sessions no workspace owns (left by a deleted group, or started without one)',
         cleanupArchivedTag: '{m} hidden',
-        cleanupArchivedNote: 'This also deletes {m} entry(ies) the default view hides (archived / subagent etc.).',
+        cleanupArchivedNote: 'This also deletes {m} entry(ies) the default view hides (archived / subagent / side conversation etc.).',
       },
     }
 
@@ -335,7 +337,11 @@ window.__ModuleLoader__.load({
         currentWorkspace.sessionIds.every((id) => result.removed.has(id))
     }
 
-    /** Session rows are keyed by id, not by a `row.sessionId` field. */
+    /**
+     * Session rows are keyed by id, not by a `row.sessionId` field. Subagent
+     * and side-conversation rows are never sidebar rows: they ride with the
+     * parent they name, and never count as "Ungrouped".
+     */
     function bucketSessions(byId, owned) {
       const entries = byId instanceof Map ? byId : Object.entries(byId ?? {})
       const ungrouped = []
@@ -344,7 +350,7 @@ window.__ModuleLoader__.load({
         if (row === null || typeof row !== 'object') continue
         const id = typeof row.id === 'string' && row.id !== '' ? row.id : key
         if (typeof id !== 'string' || id === '') continue
-        if (row.origin === 'subagent') subagents.set(id, row.parentId)
+        if (row.origin === 'subagent' || row.origin === 'side') subagents.set(id, row.parentId)
         else if (!owned.has(id)) ungrouped.push(id)
       }
       return { ungrouped, subagents }
@@ -517,6 +523,7 @@ window.__ModuleLoader__.load({
             if (!alive || typeof payload?.busy !== 'boolean') return
             setInfo({
               subagents: Number(payload.subagents) || 0,
+              sides: Number(payload.sides) || 0,
               forks: Number(payload.forks) || 0,
               active: payload.busy ? payload.active ?? [] : [],
             })
@@ -535,7 +542,7 @@ window.__ModuleLoader__.load({
           if (status === 409) {
             // The Host found work the menu did not know about (or a stop did
             // not finish): show what is running and offer stop-and-delete.
-            setInfo((current) => ({ subagents: 0, forks: 0, ...(current ?? {}), active: payload?.active ?? [] }))
+            setInfo((current) => ({ subagents: 0, sides: 0, forks: 0, ...(current ?? {}), active: payload?.active ?? [] }))
             setStopStage(false)
             if (payload?.code === 'stop-timeout') setError(t('stopTimeout'))
             return
@@ -573,6 +580,7 @@ window.__ModuleLoader__.load({
             h('p', { className: 'dsh-sd-desc' },
               t('confirmDesc', { title: request.displayTitle || request.sessionId })),
             (info?.subagents ?? 0) > 0 && h('p', { className: 'dsh-sd-note' }, t('confirmSubtree', { n: info.subagents })),
+            (info?.sides ?? 0) > 0 && h('p', { className: 'dsh-sd-note' }, t('confirmSides', { n: info.sides })),
             (info?.forks ?? 0) > 0 && h('p', { className: 'dsh-sd-note' }, t('confirmForks', { n: info.forks })),
             h('p', { className: 'dsh-sd-note' }, t('confirmNote')),
             busy && h('p', { className: 'dsh-sd-warn' },
