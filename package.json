@@ -28,8 +28,8 @@
     "session-management"
   ],
   "scripts": {
-    "test": "node tools/check-declaration.mjs && node tools/smoke-host.mjs && node tools/smoke-host.mjs 0.2.1 && node tools/smoke-host.mjs 0.3.0-rc.1 && node tools/smoke-client.mjs && node tools/smoke-real-dsh.mjs",
-    "prepublishOnly": "node tools/check-declaration.mjs && node tools/smoke-host.mjs && node tools/smoke-host.mjs 0.2.1 && node tools/smoke-host.mjs 0.3.0-rc.1 && node tools/smoke-client.mjs && node tools/smoke-real-dsh.mjs"
+    "test": "node tools/check-declaration.mjs && node tools/smoke-host.mjs && node tools/smoke-host.mjs 0.2.1 && node tools/smoke-host.mjs 0.3.0-rc.1 && node tools/smoke-client.mjs && node tools/smoke-real-dsh.mjs && node tools/smoke-real-http.mjs",
+    "prepublishOnly": "node tools/check-declaration.mjs && node tools/smoke-host.mjs && node tools/smoke-host.mjs 0.2.1 && node tools/smoke-host.mjs 0.3.0-rc.1 && node tools/smoke-client.mjs && node tools/smoke-real-dsh.mjs && node tools/smoke-real-http.mjs"
   },
   "files": [
     "index.js",
