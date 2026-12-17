@@ -91,3 +91,11 @@ DSH 桌面版从 0.2.x 升到 `0.3.0-rc.1` 后，对插件做了一次逐面审�
 - 原因：0.3 的路由声明了 `auth: 'required'`，webserver 在进入处理函数前已经用 `webserver/authorize`（connection 插件自己的 Host/Origin 围栏 + 凭据认证）放行，并把通过认证的 peer 交给处理函数。1.7.3 又在处理函数里调用一次 `connection.admit(req)`；在 cordis 4.2 下，经本插件的 context 读取的 `admit` 会访问 `connection.authentication`，抛出 `cannot get property "connection.authentication" without inject`，被兜底判为"无法完成连接信任检查"。用真实 0.3 包（cordis + dsh-client-connection）复现确认。
 - 修复（index.js `rejectUntrusted`）：处理函数拿到 webserver 交来的 peer 时，只做"必须是本机 owner"的检查，不再重复认证——与 DSH 自带的 `/api` 路由（`dsh-client-connection` 的 `handler(req, res, peer)`）做法一致。没有 peer 的旧宿主（0.2.x）仍走原来的 `requestRejection` / `admit` 围栏，异常仍然拒绝（fail closed），并把异常写进 `session-delete.log`。
 - 测试：smoke-host 0.3 模式新增回归用例（伪 `admit` 按真实 cordis 4.2 抛 `without inject`，要求 owner peer 直接通过且 `admit` 调用次数为 0）；把修复撤掉时该用例失败，报错正是「无法完成连接信任检查」。
+
+## 1.7.5 补丁：带 worktree 的会话删除卡在「正在删除…」数十秒，并留下检出目录
+
+- 现象（DSH 0.3.0-rc.3 实测）：删除用 DSH worktree 建过检出（`<仓库>/.agents/worktrees/dsh-<会话 id 前缀>-…`）的会话时，确认框停在「正在删除…」17–37 秒才结束；删完后那个检出目录和分支还在。没建过 worktree 的会话约 40 ms 删完。`session-delete.log` 里慢的那几次，时间全花在 `unload … (detached)` 与 `deleted …` 之间，且一一对应带 worktree 的会话。
+- 原因：第 2 步 `archiveSession` 触发 `workspace/session-archived`，`dsh-experimental-worktree` 据此开始回收该会话建的检出：先 `sessionQuery.listSessions`，再对每个未归档会话查是否引用这个检出——投影缓存里没有 `worktree` 行的老会话要整份读日志（实测 ~690 个），要几十秒。第 7 步 `unarchiveSession` 触发 `workspace/session-unarchiving`，该监听会**取消**这次回收并 `await` 它结束，而这一切发生在注册表串行的操作队列里。于是删除请求（以及期间所有其他注册表操作）要等完整次扫描，回收又被取消，检出目录被留下。
+- 修复（index.js 第 7 步 + `pendingWorktreeCleanup` / `state.unarchiveAfterCleanup`）：取消归档前先用 `worktrees.cleanupOf(id, null)` 看该成员有没有还在进行（`status: 'scheduled'`）的回收；有就不在请求里取消归档，而是在后台 `cleanupOf(id, revision)` 等回收结束后再 `unarchiveSession`。请求立即返回（响应多一个 `worktreeCleanup` 字段），注册表队列不被占住，回收按官方归档的规则完成：检出干净且没有别的会话在用才移除，分支保留。DSH 在此之前退出时，留在归档集合里的 id 由下次启动的清理收尾。没有 `worktrees` 服务的宿主（0.2.x）行为不变。日志的 `deleted` 行新增 `worktreeCleanup=` 与 `ms=`，后台取消归档另记一行 `deferred unarchive … worktree cleanup <结果> after <ms>`。
+- 测试：smoke-host 0.3 模式新增 [17]，按真实插件的行为模拟回收（归档开始、取消归档时取消并等待）。撤掉修复时 5 项失败（删除 1.5 s 内不返回、另一次删除被堵、回收被取消）。smoke-real-dsh 新增一项契约检查，对照已安装包确认 archived / unarchiving 监听与 `cleanupOf(sessionId, revision)` 的形状。
+- 未改：删除被拒后的回滚（停止超时、归档时撞上活动）仍同步取消归档——会话没删，取消回收是对的，但带 worktree 时这一步仍会等扫描结束。

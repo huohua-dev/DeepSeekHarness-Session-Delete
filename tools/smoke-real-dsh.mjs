@@ -117,6 +117,21 @@ const { SessionStore } = await lib('dsh-session-store')
   const controller = src('dsh-api-session-controller', 'index.ts')
   check('host: session/disposed becomes api-session/removed for the browser', /ctx\.on\('session\/disposed'[\s\S]{0,80}api-session\/removed/.test(controller))
 }
+{
+  // The deferred unarchive (step 7 of a delete) rests on this contract: archiving starts a
+  // reclamation that `workspace/session-unarchiving` cancels and awaits, and
+  // `worktrees.cleanupOf(id, null | revision)` reads / awaits it.
+  const archive = src('dsh-experimental-worktree', 'archive.ts')
+  const service = src('dsh-experimental-worktree', 'index.ts')
+  const types = src('dsh-experimental-worktree', 'types.ts')
+  check("host: worktree reclamation — archived schedules, unarchiving cancels and awaits, cleanupOf(id, revision) on 'worktrees'",
+    !has('dsh-experimental-worktree') || (
+      /ctx\.on\('workspace\/session-archived', \(\{ sessionId \}\) => \{ this\.schedule\(sessionId\) \}\)/.test(archive) &&
+      /'workspace\/session-unarchiving'[\s\S]{0,200}attempt\.cancelled = true\s*\n\s*await attempt\.done/.test(archive) &&
+      /async cleanupOf\(sessionId: SessionId, revision: number \| null\): Promise<WorktreeCleanup \| null>/.test(service) &&
+      /super\(ctx, 'worktrees'\)/.test(service) &&
+      /readonly status: 'scheduled' \| 'retained' \| 'removed' \| 'failed'/.test(types)))
+}
 
 /* ------------------------------------------------------------------------ *
  * A. static contract (Client)

@@ -54,6 +54,9 @@
  *   7. fully removed members are unarchived again (the registry tolerates
  *      gone ids); a member that is still resident stays archived as an honest
  *      "hidden until restart" fallback, and the response says `hidden: true`.
+ *      A member whose archive started a worktree reclamation (0.3
+ *      `worktrees`) is unarchived in the background once that reclamation
+ *      settles — never in the request, see {@link pendingWorktreeCleanup}.
  *
  * Runtime contracts verified against app.asar 0.2.1-rc.3 and 0.2.2-rc.1
  * (0.2.2 rewrote the schedule service: `delete` → `edit({action:'delete'})`
@@ -740,6 +743,42 @@ const registryOf = (ctx) => {
   return registry
 }
 
+/* ------------------------------------------------------------------------ *
+ * Archive-triggered worktree reclamation (0.3)
+ * ------------------------------------------------------------------------ */
+
+/**
+ * The revision of a worktree reclamation that the archive in step 2 started
+ * for one member and that is still running, if any.
+ *
+ * 0.3's `worktrees` service (`dsh-experimental-worktree`) listens to
+ * `workspace/session-archived`: when the archived Session created a checkout,
+ * it checks every other Session for a reference to that checkout
+ * (`sessionQuery.listSessions`, plus one full log observation per Session
+ * whose projection cache lacks the `worktree` row — tens of seconds on a
+ * large history), then removes the checkout if it is clean and unreferenced.
+ * Its `workspace/session-unarchiving` listener CANCELS that attempt and then
+ * awaits it, inside the registry's serialized operation queue. Unarchiving in
+ * the request therefore (a) held the delete — and every other registry
+ * operation — for the whole scan, and (b) cancelled the reclamation, so the
+ * deleted Session's checkout was left behind. Such members are unarchived
+ * after the reclamation settles instead (`state.unarchiveAfterCleanup`).
+ * @param {object} ctx - the Host plugin context.
+ * @param {string} sessionId - an archived member.
+ * @returns {Promise<number|undefined>} the attempt revision while it is still running.
+ */
+async function pendingWorktreeCleanup(ctx, sessionId) {
+  const worktrees = serviceOf(ctx, 'worktrees')
+  if (typeof worktrees?.cleanupOf !== 'function') return undefined
+  try {
+    // `null` reads at once; the status stays `scheduled` until the attempt settles.
+    const attempt = await worktrees.cleanupOf(sessionId, null)
+    return attempt?.status === 'scheduled' && typeof attempt.revision === 'number' ? attempt.revision : undefined
+  } catch {
+    return undefined
+  }
+}
+
 const idsOf = (value) => (Array.isArray(value) ? value : [])
 
 /** Workspace entities in registry order; tolerates a registry without `list`. */
@@ -864,6 +903,7 @@ async function loadHeadersFor(ctx, state, sessionId) {
  */
 async function deleteSession(ctx, state, rootId, stopActivity) {
   const { options } = state
+  const started = Date.now()
   const registry = registryOf(ctx)
   const { headers, locations, fallback } = await loadHeadersFor(ctx, state, rootId)
   const rootKnown = headers.has(rootId) || isResident(ctx, rootId)
@@ -1006,10 +1046,19 @@ async function deleteSession(ctx, state, rootId, stopActivity) {
   }
   await verifyNotStored(ctx, members, payloadFailed, errors)
 
-  // 7. Gone members leave the archive set; resident ones stay hidden.
+  // 7. Gone members leave the archive set; resident ones stay hidden. A member
+  //    whose worktree reclamation is still running leaves it once that
+  //    settles, in the background (see pendingWorktreeCleanup).
   const stillResident = members.filter((id) => isResident(ctx, id))
+  const worktreeCleanup = []
   for (const id of members) {
     if (stillResident.includes(id) || payloadFailed.has(id)) continue
+    const revision = await pendingWorktreeCleanup(ctx, id)
+    if (revision !== undefined) {
+      worktreeCleanup.push(id)
+      state.unarchiveAfterCleanup(id, revision)
+      continue
+    }
     try {
       await registry.unarchiveSession(id)
     } catch (error) {
@@ -1021,7 +1070,7 @@ async function deleteSession(ctx, state, rootId, stopActivity) {
   state.headers.forget(deleted)
 
   const hidden = stillResident.length > 0
-  void opLog(`deleted ${rootId}: members=${deleted.length} paths=${removedPaths.length} unloaded=${unloaded.length} hidden=${hidden} reminders=${reminders.length} autoResume=${autoResume.length} errors=${errors.map((e) => `${e.sessionId}:${e.step}`).join(',') || '-'}`)
+  void opLog(`deleted ${rootId}: members=${deleted.length} paths=${removedPaths.length} unloaded=${unloaded.length} hidden=${hidden} reminders=${reminders.length} autoResume=${autoResume.length} worktreeCleanup=${worktreeCleanup.length} ms=${Date.now() - started} errors=${errors.map((e) => `${e.sessionId}:${e.step}`).join(',') || '-'}`)
   return {
     status: 200,
     body: {
@@ -1035,6 +1084,7 @@ async function deleteSession(ctx, state, rootId, stopActivity) {
       autoResume,
       unloaded,
       resident: stillResident,
+      ...(worktreeCleanup.length === 0 ? {} : { worktreeCleanup }),
       ...(archiveSkipped.length === 0 ? {} : { archiveSkipped }),
       live: stillResident.includes(rootId),
       hidden,
@@ -1144,6 +1194,31 @@ export function apply(ctx, config = {}) {
       }, options.residualPurgeMs)
       timer.unref?.()
       timers.add(timer)
+    },
+    /**
+     * Unarchive a deleted member once its archive-triggered worktree
+     * reclamation settled — waited for OUTSIDE the registry queue, so neither
+     * the delete request nor any other registry operation waits on the scan,
+     * and the reclamation is not cancelled. A member still archived when DSH
+     * stops is dropped by the next startup prune.
+     */
+    unarchiveAfterCleanup(sessionId, revision) {
+      void (async () => {
+        const since = Date.now()
+        let outcome = 'gone'
+        try {
+          const settled = await serviceOf(ctx, 'worktrees')?.cleanupOf?.(sessionId, revision)
+          if (typeof settled?.status === 'string') outcome = settled.status
+        } catch (error) {
+          outcome = `wait-failed (${messageOf(error)})`
+        }
+        try {
+          await registryOf(ctx).unarchiveSession(sessionId)
+          await opLog(`deferred unarchive ${sessionId}: worktree cleanup ${outcome} after ${Date.now() - since}ms`)
+        } catch (error) {
+          await opLog(`deferred unarchive ${sessionId} failed (worktree cleanup ${outcome}): ${messageOf(error)}`)
+        }
+      })()
     },
   }
 

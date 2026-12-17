@@ -1008,6 +1008,82 @@ if (IS_03) {
 }
 
 /* ------------------------------------------------------------------------ *
+ * 17. 0.3 worktree reclamation: the delete must not wait for it, nor cancel it
+ *
+ * Mirrors `dsh-experimental-worktree`: archiving a Session that created a
+ * checkout starts a reclamation that scans every Session (tens of seconds on
+ * a real history); its `workspace/session-unarchiving` listener cancels the
+ * attempt and awaits it inside the registry queue. Regression: unarchiving
+ * in the request kept the dialog on 「正在删除…」 for the whole scan and left
+ * the checkout behind.
+ * ------------------------------------------------------------------------ */
+if (IS_03) {
+  const owners = new Set()
+  const attempts = new Map()
+  let revisions = 0
+  let releaseScan
+  const scanGate = new Promise((resolve) => { releaseScan = resolve })
+  on('workspace/session-archived', ({ sessionId }) => {
+    if (!owners.has(sessionId)) return
+    const attempt = { revision: ++revisions, status: 'scheduled', cancelled: false }
+    attempt.done = scanGate.then(() => {
+      attempt.status = attempt.cancelled ? 'retained' : 'removed'
+      calls.push(`worktree-${attempt.status}:${sessionId}`)
+    })
+    attempts.set(sessionId, attempt)
+  })
+  on('workspace/session-unarchiving', async ({ sessionId }) => {
+    const attempt = attempts.get(sessionId)
+    if (attempt === undefined) return
+    attempt.cancelled = true
+    await attempt.done
+    attempts.delete(sessionId)
+  })
+  const worktrees = {
+    async cleanupOf(sessionId, revision) {
+      const attempt = attempts.get(sessionId)
+      if (attempt === undefined || (revision !== null && revision !== attempt.revision)) return null
+      if (revision !== null) await attempt.done
+      return attempts.get(sessionId) === attempt ? { revision: attempt.revision, status: attempt.status } : null
+    },
+  }
+  routes.clear()
+  mod.apply(makeCtx({ worktrees }), OPTIONS)
+  await sleep(50) // startup prune (its listing must not race the sessions below)
+
+  const W = addSession(top(), { live: true })
+  const W_CHILD = addSession(bare(), { parentSession: W, origin: 'subagent' })
+  owners.add(W)
+  emit('session/created', { id: W })
+  calls.length = 0
+  const timedOut = Symbol('timeout')
+  const res = await Promise.race([del(W), sleep(1500).then(() => timedOut)])
+  check('[17] delete answers while the worktree reclamation is still scanning', res !== timedOut && res.status === 200 && res.body.ok === true, res === timedOut ? 'still waiting after 1.5s' : JSON.stringify(res.body))
+  if (res !== timedOut) {
+    check('[17] the member is reported as deleted and its pending reclamation is named', res.body.deleted.includes(W) && res.body.deleted.includes(W_CHILD) && goneOnDisk(W) && res.body.worktreeCleanup?.length === 1 && res.body.worktreeCleanup[0] === W, JSON.stringify(res.body))
+    check('[17] a member without a reclamation is unarchived at once', !registry.archivedSessionIds.includes(W_CHILD))
+  }
+  check('[17] the reclamation was not cancelled by the delete', attempts.get(W)?.cancelled === false && !calls.includes(`unarchive:${W}`))
+  check('[17] the reclaiming member stays archived (hidden) meanwhile', registry.archivedSessionIds.includes(W))
+
+  // The registry queue is not held: another delete goes through meanwhile.
+  const OTHER = addSession(top())
+  const other = await Promise.race([del(OTHER), sleep(1500).then(() => timedOut)])
+  check('[17] another delete is not blocked behind the running reclamation', other !== timedOut && other.status === 200 && other.body.ok === true && !registry.archivedSessionIds.includes(OTHER), other === timedOut ? 'blocked' : JSON.stringify(other.body))
+
+  releaseScan()
+  await sleep(60)
+  check('[17] once the reclamation settles (checkout removed), the member is unarchived',
+    calls.includes(`worktree-removed:${W}`) && !calls.includes(`worktree-retained:${W}`) && !registry.archivedSessionIds.includes(W) &&
+    calls.indexOf(`worktree-removed:${W}`) < calls.indexOf(`unarchive:${W}`), JSON.stringify({ calls: calls.filter((c) => c.includes(W)), archived: registry.archivedSessionIds }))
+  await sleep(30)
+  check('[17] the deferred unarchive is logged with the cleanup outcome', readFileSync(LOG, 'utf8').includes(`deferred unarchive ${W}: worktree cleanup removed`))
+  routes.clear()
+  mod.apply(makeCtx(), OPTIONS)
+  await sleep(30)
+}
+
+/* ------------------------------------------------------------------------ *
  * 12. log: async, rotated, no titles
  * ------------------------------------------------------------------------ */
 {
